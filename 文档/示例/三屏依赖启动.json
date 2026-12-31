@@ -1,0 +1,73 @@
+{
+  "active": "demo",
+  "font_size": 14,
+  "history_kib": 64,
+  "gpu_logs": true,
+  "minimize_to_tray": true,
+  "close_to_tray": false,
+  "tabs": [
+    {
+      "id": "demo",
+      "name": "示例项目",
+      "layout": 3,
+      "panes": [
+        {
+          "id": "server",
+          "name": "服务",
+          "script": "server.py",
+          "python": "D:\\Demo\\Python\\python.exe",
+          "cwd": "D:\\Demo\\Tasks",
+          "auto_start": true,
+          "check_external": true,
+          "check_ports": [
+            18080
+          ]
+        },
+        {
+          "id": "worker",
+          "name": "后台任务",
+          "script": "worker.py",
+          "python": "D:\\Demo\\Python\\python.exe",
+          "cwd": "D:\\Demo\\Tasks",
+          "auto_start": true,
+          "depends_on": "server",
+          "ready_url": "http://127.0.0.1:18080/health",
+          "ready_json_array": false,
+          "start_delay_secs": 3,
+          "wait_timeout_secs": 120
+        },
+        {
+          "id": "report",
+          "name": "报表",
+          "script": "report.py",
+          "python": "D:\\Demo\\Python\\python.exe",
+          "cwd": "D:\\Demo\\Tasks",
+          "auto_start": false,
+          "python_args": [
+            "-X",
+            "utf8"
+          ],
+          "args": [
+            "--input",
+            "D:\\Demo\\Tasks\\data files\\sample.csv",
+            "--label",
+            "示例 一组"
+          ],
+          "env": {
+            "APP_MODE": "demo",
+            "LABEL": "来源=A"
+          },
+          "conda": false,
+          "conda_root": "",
+          "user_site": "inherit",
+          "prefer_env": false,
+          "check_external": false,
+          "check_ports": []
+        },
+        {
+          "id": "empty"
+        }
+      ]
+    }
+  ]
+}

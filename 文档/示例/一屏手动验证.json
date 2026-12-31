@@ -1,0 +1,25 @@
+{
+  "active": "main",
+  "font_size": 14,
+  "history_kib": 64,
+  "tabs": [
+    {
+      "id": "main",
+      "name": "快速验证",
+      "layout": 1,
+      "panes": [
+        {
+          "id": "lookup",
+          "name": "查找命令",
+          "kind": "exe",
+          "script": "C:\\Windows\\System32\\where.exe",
+          "args": ["cmd.exe"],
+          "auto_start": false
+        },
+        {"id": "slot2"},
+        {"id": "slot3"},
+        {"id": "slot4"}
+      ]
+    }
+  ]
+}

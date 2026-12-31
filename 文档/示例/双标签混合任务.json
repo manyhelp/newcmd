@@ -1,0 +1,52 @@
+{
+  "active": "daily",
+  "font_size": 14,
+  "history_kib": 64,
+  "gpu_logs": true,
+  "minimize_to_tray": true,
+  "close_to_tray": false,
+  "tabs": [
+    {
+      "id": "daily",
+      "name": "日常任务",
+      "layout": 2,
+      "panes": [
+        {
+          "id": "api", "name": "本地服务", "kind": "exe",
+          "script": "D:\\Demo\\bin\\service.exe",
+          "check_ports": [18120], "auto_start": true
+        },
+        {
+          "id": "consumer", "name": "处理队列", "kind": "python",
+          "python": "D:\\Demo\\Tasks\\.venv\\Scripts\\python.exe",
+          "cwd": "D:\\Demo\\Tasks", "script": "consume.py",
+          "python_args": ["-X", "utf8"],
+          "args": ["--group", "示例 一组"], "env": {"APP_MODE": "demo"},
+          "auto_start": true, "depends_on": "api",
+          "ready_url": "http://127.0.0.1:18120/ready",
+          "ready_json_array": true, "wait_timeout_secs": 90, "start_delay_secs": 5
+        },
+        {"id": "daily-3"},
+        {"id": "daily-4"}
+      ]
+    },
+    {
+      "id": "tools",
+      "name": "维护工具",
+      "layout": 2,
+      "panes": [
+        {
+          "id": "audit", "name": "检查文件", "kind": "batch",
+          "script": "D:\\Demo\\Tasks\\audit.cmd",
+          "args": ["D:\\Demo\\Input Files"], "auto_start": false
+        },
+        {
+          "id": "summary", "name": "汇总", "kind": "batch",
+          "script": "D:\\Demo\\Tasks\\summary.bat", "auto_start": false
+        },
+        {"id": "tools-3"},
+        {"id": "tools-4"}
+      ]
+    }
+  ]
+}
