@@ -189,6 +189,9 @@ impl Widgets {
                     SetFocus(GetParent(c));
                 }
                 ShowWindow(c, SW_HIDE);
+                // A pinned selection can outlive its tab. Only the visible
+                // session should own the slot's command IDs.
+                SetWindowLongPtrW(c, GWLP_ID, 0);
             }
             self.shown = false;
         }
@@ -239,6 +242,13 @@ unsafe fn restore_edit(edit: HWND, text: &str, sel: u32) {
 }
 
 impl Session {
+    fn forget_finished(&mut self, host: &Host, id: &str) {
+        host.remove(id);
+        // The next registration starts a fresh cursor sequence.
+        self.cursor = 0;
+        self.cleared = 0;
+    }
+
     // Keep the backend job, its bounded log and explicit clear cursor alive.
     // Only the native view and its duplicate text are discarded.
     unsafe fn detach(&mut self) -> Option<Widgets> {
@@ -288,6 +298,8 @@ struct App {
     window: HWND,
     selection: actions::TabSelection,
     backend: Shared,
+    // Recomputed on configuration replacement, set directly on tab clicks.
+    active_index: usize,
     cfg: Config,
     panes: HashMap<String, Session>,
     startup: crate::sequence::Queue,
@@ -315,23 +327,26 @@ struct App {
     rx: mpsc::Receiver<(String, Result<(), String>)>,
 }
 impl App {
-    fn tab(&self) -> &Tab {
-        self.cfg
-            .tabs
+    fn config_index(cfg: &Config) -> usize {
+        cfg.tabs
             .iter()
-            .find(|t| t.id == self.cfg.active)
-            .unwrap()
+            .position(|t| t.id == cfg.active)
+            .expect("validated active tab")
+    }
+    fn tab(&self) -> &Tab {
+        &self.cfg.tabs[self.index()]
     }
     fn index(&self) -> usize {
-        self.cfg
-            .tabs
-            .iter()
-            .position(|t| t.id == self.cfg.active)
-            .unwrap()
+        debug_assert_eq!(self.cfg.tabs[self.active_index].id, self.cfg.active);
+        self.active_index
     }
-    fn visible(&self) -> Vec<Pane> {
+    fn visible_ids(&self) -> Vec<String> {
         let t = self.tab();
-        t.panes[..t.layout].to_vec()
+        t.panes[..t.layout]
+            .iter()
+            .filter(|p| !p.script.is_empty())
+            .map(|p| p.id.clone())
+            .collect()
     }
     fn busy(&self, id: &str) -> bool {
         self.panes.get(id).is_some_and(Session::active)
@@ -644,6 +659,10 @@ impl App {
     }
 
     unsafe fn relayout(&mut self) {
+        self.layout(false);
+    }
+
+    unsafe fn layout(&mut self, partial: bool) {
         if self.hidden || self.fonts.is_none() {
             self.poll();
             return;
@@ -660,13 +679,15 @@ impl App {
             return;
         }
         let width = dip(client.right, self.dpi);
+        let height = dip(client.bottom, self.dpi);
+        let partial = partial && self.width == width && self.height == height;
         if self.width != width {
             self.hot = 0;
             self.press = 0;
             self.width = width;
         }
         self.reveal_tab();
-        self.height = dip(client.bottom, self.dpi);
+        self.height = height;
         let tab = &self.cfg.tabs[self.index()];
         let panes = &tab.panes[..tab.layout];
         let now = Instant::now();
@@ -740,15 +761,15 @@ impl App {
                 let log = &mut state.widgets.as_mut().unwrap().log;
                 log.set_history_limit(self.cfg.history_kib * 1024);
                 log.set_gpu(self.cfg.gpu_logs);
-                let target = if p.module {
-                    format!("-m {}", p.script)
-                } else {
-                    filename(&p.script)
-                };
-                let env = if p.conda { "Conda · " } else { "" };
                 if state.message_text.is_some() {
                     state.show_message();
                 } else if state.state.is_empty() && !state.blank {
+                    let target = if p.module {
+                        format!("-m {}", p.script)
+                    } else {
+                        filename(&p.script)
+                    };
+                    let env = if p.conda { "Conda · " } else { "" };
                     let text = if p.kind.is_python() {
                         format!(
                             "❯ {} -u {}\r\n{}{}",
@@ -773,7 +794,12 @@ impl App {
                 }
             }
             let w = state.widgets.as_mut().unwrap();
-            if w.base != base {
+            // A selection can keep the same hidden HWND alive after an
+            // asynchronous filter change lost ownership of its slot ID.
+            if !w.shown && state.search {
+                w.log.set_filter(&read_text(w.search));
+            }
+            if !w.shown || w.base != base {
                 for (k, h) in [w.log.hwnd(), w.input, w.search].into_iter().enumerate() {
                     SetWindowLongPtrW(h, GWLP_ID, base as isize + k as isize);
                 }
@@ -808,7 +834,11 @@ impl App {
                 w.log.finish_rebind();
             }
         }
-        self.repaint();
+        if partial {
+            self.repaint_frames();
+        } else {
+            self.repaint();
+        }
     }
     unsafe fn dpi_changed(&mut self, dpi: u32) {
         self.tips = None;
@@ -1193,7 +1223,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if !app.hidden || w == 1003 {
                     app.command(w as i32);
                 }
-                app.repaint();
             }
             FILTER => {
                 // A pending edit may have moved since EN_CHANGE was posted.
@@ -1380,6 +1409,7 @@ pub fn run() -> Result<(), String> {
         let app = App {
             window: h,
             selection: Default::default(),
+            active_index: App::config_index(&cfg),
             cfg,
             backend,
             panes: HashMap::new(),

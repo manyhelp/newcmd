@@ -39,8 +39,9 @@ impl App {
         for id in removed {
             self.panes.remove(&id);
         }
-        let changed_layout = self.cfg.active != cfg.active
-            || self.tab().layout != cfg.tabs.iter().find(|t| t.id == cfg.active).unwrap().layout;
+        let active = Self::config_index(&cfg);
+        let changed_layout =
+            self.cfg.active != cfg.active || self.tab().layout != cfg.tabs[active].layout;
         if self.cfg.history_kib != cfg.history_kib {
             let limit = cfg.history_kib * 1024;
             self.backend.host.set_history_limit(limit);
@@ -51,6 +52,7 @@ impl App {
             }
         }
         let resize = self.cfg.font_size != cfg.font_size || self.cfg.gpu_logs != cfg.gpu_logs;
+        self.active_index = active;
         self.cfg = cfg;
         self.check_calendar(true);
         if resize {
@@ -88,7 +90,9 @@ impl App {
             self.reveal_tab();
             self.repaint_tabs();
         } else {
+            let partial = self.same_controls(t);
             self.selection.begin(&self.cfg.active);
+            self.active_index = index;
             self.cfg.active.clone_from(&t.id);
             self.backend
                 .workspace
@@ -99,7 +103,7 @@ impl App {
                 .clone_from(&t.id);
             self.zoom = None;
             self.hot = 0;
-            self.relayout();
+            self.layout(partial);
             if SetTimer(self.window, SAVE_ACTIVE, SAVE_DELAY_MS, None) == 0 {
                 self.flush_selection();
             }
@@ -159,12 +163,11 @@ impl App {
     }
 
     pub(super) unsafe fn finish_tab_menu(&mut self, result: i32) {
-        self.hot = 0;
+        self.hover(0);
         self.press = 0;
         if result > 0 {
             self.activate_tab(result as usize - 1);
         }
-        self.repaint();
     }
     pub(super) unsafe fn check_calendar(&mut self, reload: bool) {
         use crate::schedule::LocalMinute;
@@ -204,22 +207,15 @@ impl App {
     }
 
     pub(super) unsafe fn start_automatic(&mut self) {
-        let targets: Vec<_> = self.cfg.automatic().cloned().collect();
+        let targets: Vec<_> = self.cfg.automatic().map(|p| p.id.clone()).collect();
         if targets.is_empty() {
             return;
         }
-        for pane in targets {
-            self.start(&pane, false);
+        for id in targets {
+            self.start_by_id(&id, false);
         }
         self.poll();
         self.repaint();
-    }
-
-    unsafe fn start(&mut self, p: &Pane, restart: bool) {
-        if p.script.is_empty() {
-            return;
-        }
-        self.start_by_id(&p.id, restart);
     }
 
     unsafe fn start_by_id(&mut self, id: &str, restart: bool) {
@@ -245,6 +241,9 @@ impl App {
         // save of B must keep A as the actual command until that job exits.
         if !restart {
             self.live_edits.remove(id);
+            // A fresh reservation has no live job. A delayed/cancelled
+            // launch must never restore the previous run's terminal state.
+            s.forget_finished(&self.backend.host, id);
         }
         s.pending = true;
         s.restarting = restart;
@@ -375,6 +374,10 @@ impl App {
                 }
                 s.pending = false;
                 if !self.backend.host.active(id) {
+                    if s.restarting {
+                        // The original process exited while restart waited.
+                        s.forget_finished(&self.backend.host, id);
+                    }
                     self.live_edits.remove(id);
                     s.state = "stopped";
                     s.message("已取消等待启动", "system");
@@ -390,15 +393,15 @@ impl App {
             }
         }
     }
-    unsafe fn send(&mut self, p: &Pane) {
-        let Some(w) = self.panes.get(&p.id).and_then(|s| s.widgets.as_ref()) else {
+    unsafe fn send(&mut self, id: &str) {
+        let Some(w) = self.panes.get(id).and_then(|s| s.widgets.as_ref()) else {
             return;
         };
         if !w.input_active {
             return;
         }
         let text = read_text(w.input);
-        if let Err(e) = self.backend.host.input(&p.id, text) {
+        if let Err(e) = self.backend.host.input(id, text) {
             self.note(&e)
         } else {
             SetWindowTextW(w.input, wide("").as_ptr());
@@ -406,15 +409,30 @@ impl App {
         }
     }
     pub(super) unsafe fn command(&mut self, id: i32) {
+        // Switching tabs already polls during layout and schedules the
+        // appropriate damage. A second full repaint would erase that saving.
+        match id {
+            1007 => self.shift_tabs(-1),
+            1008 => self.shift_tabs(1),
+            TAB_CMD..=i32::MAX => self.activate_tab((id - TAB_CMD) as usize),
+            1100..=1999 => self.activate_tab((id - 1100) as usize),
+            _ => {
+                self.task_command(id);
+                self.repaint();
+            }
+        }
+    }
+
+    unsafe fn task_command(&mut self, id: i32) {
         match id {
             1003 | 1004 => {
-                for pane in self.visible() {
+                for key in self.visible_ids() {
                     if id == 1003 {
-                        if !self.busy(&pane.id) {
-                            self.start(&pane, false)
+                        if !self.busy(&key) {
+                            self.start_by_id(&key, false)
                         }
                     } else {
-                        self.stop(&pane.id)
+                        self.stop(&key)
                     }
                 }
             }
@@ -439,34 +457,30 @@ impl App {
                 self.background();
                 return;
             }
-            1007 => self.shift_tabs(-1),
-            1008 => self.shift_tabs(1),
-            TAB_CMD..=i32::MAX => self.activate_tab((id - TAB_CMD) as usize),
-            1100..=1999 => self.activate_tab((id - 1100) as usize),
             2000..=2399 => {
                 let i = ((id - 2000) / 100) as usize;
-                if i >= self.tab().layout {
+                if i >= self.tab().layout || self.tab().panes[i].script.is_empty() {
                     return;
                 }
-                let p = self.tab().panes[i].clone();
+                let key = self.tab().panes[i].id.clone();
                 match id % 100 {
-                    3 => self.send(&p),
-                    12 => self.stop(&p.id),
+                    3 => self.send(&key),
+                    12 => self.stop(&key),
                     13 => {
-                        if !self.busy(&p.id) {
-                            self.start(&p, false)
+                        if !self.busy(&key) {
+                            self.start_by_id(&key, false)
                         }
                     }
                     4 => {
-                        if self.busy(&p.id) {
-                            self.stop(&p.id)
+                        if self.busy(&key) {
+                            self.stop(&key)
                         } else {
-                            self.start(&p, false)
+                            self.start_by_id(&key, false)
                         }
                     }
                     5 => {
-                        if self.panes.get(&p.id).is_some_and(|s| s.state == "running") {
-                            self.start(&p, true)
+                        if self.panes.get(&key).is_some_and(|s| s.state == "running") {
+                            self.start_by_id(&key, true)
                         }
                     }
                     7 => {
@@ -478,7 +492,7 @@ impl App {
                         self.relayout();
                     }
                     8 => {
-                        if let Some(s) = self.panes.get_mut(&p.id)
+                        if let Some(s) = self.panes.get_mut(&key)
                             && let Some(w) = s.widgets.as_mut()
                         {
                             s.search = !s.search;
@@ -492,18 +506,18 @@ impl App {
                         }
                     }
                     9 => {
-                        if let Some(w) = self.panes.get(&p.id).and_then(|s| s.widgets.as_ref()) {
+                        if let Some(w) = self.panes.get(&key).and_then(|s| s.widgets.as_ref()) {
                             let result = copy(self.window, &w.log.text());
                             self.note(result.err().as_deref().unwrap_or("日志已复制"));
                         }
                     }
                     10 | 11 => {
-                        if let Some(s) = self.panes.get_mut(&p.id)
+                        if let Some(s) = self.panes.get_mut(&key)
                             && let Some(w) = s.widgets.as_mut()
                         {
                             if id % 100 == 10 {
                                 s.cleared = s.cursor;
-                                self.backend.host.clear_through(&p.id, s.cursor);
+                                self.backend.host.clear_through(&key, s.cursor);
                                 s.message_text = None;
                                 s.blank = true;
                                 w.log.clear()
@@ -529,7 +543,7 @@ impl App {
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
         let child = GetDlgCtrlID(m.hwnd);
         let pane_id = (2000..2400).contains(&child).then_some(child - child % 100);
-        if pane_id.is_some() && IsWindowVisible(m.hwnd) == 0 {
+        if m.hwnd != self.window && IsWindowVisible(m.hwnd) == 0 {
             return false;
         }
         let n = self.cfg.tabs.len();

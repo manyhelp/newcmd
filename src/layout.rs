@@ -173,6 +173,67 @@ impl App {
         let n = self.cfg.tabs.len();
         self.tab_start = Header::new(self.width, n).first(self.tab_start, self.index(), n);
     }
+    // Only skip the fixed chrome when every button and border retains its
+    // appearance. A state transition detected later in poll() still requests
+    // a full repaint. An unopened pane has the ordinary idle controls.
+    pub(super) fn same_controls(&self, next: &Tab) -> bool {
+        let old = self.tab();
+        if self.zoom.is_some()
+            || self.drag.is_some()
+            || (self.hot != 0 && self.hot < TAB_CMD)
+            || old.layout != next.layout
+        {
+            return false;
+        }
+        let background = |t: &Tab| t.panes[t.layout..].iter().any(|p| self.busy(&p.id));
+        let running = |p: &Pane| {
+            if p.script.is_empty() || self.live_edits.contains_key(&p.id) {
+                return None;
+            }
+            let Some(s) = self.panes.get(&p.id) else {
+                return Some(false);
+            };
+            if s.search || s.pending {
+                return None;
+            }
+            let enabled = match s.state {
+                "running" if s.pid.is_some() => true,
+                "" | "stopped" | "exited" => false,
+                _ => return None,
+            };
+            s.widgets
+                .as_ref()
+                .is_none_or(|w| w.input_active == enabled && w.log.following())
+                .then_some(enabled)
+        };
+        background(old) == background(next)
+            && old.panes[..old.layout]
+                .iter()
+                .zip(&next.panes)
+                .all(|(a, b)| running(a).is_some_and(|on| running(b) == Some(on)))
+    }
+
+    // The same actions remain enabled. The native controls invalidate
+    // their own text; only the tab strip, metadata and hint can differ.
+    pub(super) unsafe fn repaint_frames(&self) {
+        let header = Header::new(self.width, self.cfg.tabs.len());
+        let right =
+            TAB_LEFT + header.slots as i32 * header.pitch + if header.arrows { 2 * NAV } else { 0 };
+        InvalidateRect(self.window, &area(0, 0, right, 44).rect(self.dpi), 0);
+        for i in 0..self.tab().layout {
+            let b = self.geometry(i);
+            // The title, script, clock and status end just before the
+            // three log actions, including in the two-line layout.
+            let end = meta_pos(b, 0).x;
+            InvalidateRect(
+                self.window,
+                &area(b.x, b.y, end - b.x, self.head_height(b)).rect(self.dpi),
+                0,
+            );
+        }
+        self.repaint_hint();
+    }
+
     pub(super) fn repaint_tabs(&self) {
         if !self.hidden {
             unsafe {

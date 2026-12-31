@@ -1,8 +1,11 @@
-"""python -B tests/native_busy_tabs.py path/to/NewCmd.exe
+"""python -B tests/native_busy_tabs.py path/to/NewCmd.exe [--paint]
 
 Measure synchronous switches between live tabs, excluding verification and
 configuration parsing from the timer. Only the isolated child gets messages.
+With --paint flush pending paints, including child windows, before timing ends.
+This measures UI thread work, not presentation by the desktop compositor.
 """
+import argparse
 import ctypes as C
 import hashlib
 import json
@@ -18,7 +21,7 @@ import psutil
 import win32con as wc
 import win32gui as gui
 
-from native_perf import (ALL_START, WM_CLOSE, WORK, log_text, log_windows,
+from native_perf import (ALL_START, W, WM_CLOSE, WORK, bind, log_text, log_windows,
                          main_window, owns, require, send, send_timeout,
                          viewport, visible, wait_for)
 from native_rapid import CMD, check_instance
@@ -43,7 +46,8 @@ for line in sys.stdin:
 '''
 
 
-def run(binary):
+def run(binary, paint=False):
+    redraw = bind('RedrawWindow', W.BOOL, W.HWND, C.c_void_p, W.HANDLE, W.UINT)
     root = WORK / 'active'
     root.mkdir()
     exe = root / 'live-tabs.exe'
@@ -109,6 +113,12 @@ def run(binary):
             require(owns(app, h), 'Window changed')
             before = time.perf_counter_ns()
             ok = send_timeout(h, CMD, 1100 + i, 0, 0x2, 4000, C.byref(result))
+            if paint:
+                require(ok, 'Switch timed out')
+                # RDW_UPDATENOW | RDW_ALLCHILDREN. Do not invalidate clean
+                # regions. A final WM_NULL synchronizes with the UI thread.
+                require(redraw(h, None, None, 0x180), 'Redraw failed')
+                ok = send_timeout(h, wc.WM_NULL, 0, 0, 0x2, 4000, C.byref(result))
             durations.append((time.perf_counter_ns() - before) / 1e6)
             require(ok, 'Switch timed out')
             time.sleep(.015)
@@ -133,7 +143,7 @@ def run(binary):
         time.sleep(.35)
         send(app, h, WM_CLOSE)
         require(proc.wait(6) == 0, 'Test copy failed to close')
-        report = dict(complete=True, viewport=size, tabs=TABS, tasks=len(children),
+        report = dict(complete=True, paint=paint, viewport=size, tabs=TABS, tasks=len(children),
                       switches=len(durations), sha256=hashlib.sha256(image).hexdigest(),
                       median_ms=round(statistics.median(durations), 4),
                       p95_ms=round(sorted(durations)[113], 4), max_ms=round(max(durations), 4),
@@ -151,4 +161,8 @@ def run(binary):
 
 
 if __name__ == '__main__':
-    run(Path(sys.argv[1]).resolve(strict=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--paint', action='store_true')
+    args = parser.parse_args()
+    run(args.binary.resolve(strict=True), args.paint)

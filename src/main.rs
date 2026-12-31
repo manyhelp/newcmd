@@ -55,11 +55,14 @@ impl Controller {
         live_edits: &mut HashMap<String, Pane>,
     ) -> Result<Vec<String>, String> {
         config.validate()?;
+        // Validated pane IDs are unique. Build this temporary index before
+        // locking the workspace so saving a reorder scales linearly.
+        let by_id: HashMap<_, _> = config.panes().map(|p| (p.id.as_str(), p)).collect();
         let mut ws = self.workspace.lock().unwrap();
         let mut remove = Vec::new();
         let mut changed = Vec::new();
         for old in ws.config.panes() {
-            let new = config.panes().find(|p| p.id == old.id);
+            let new = by_id.get(old.id.as_str()).copied();
             if new.is_none_or(|p| !p.same_task(old)) {
                 if self.active(&ws, &old.id) {
                     let Some(next) = new.filter(|p| !p.script.is_empty()) else {

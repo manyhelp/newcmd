@@ -832,31 +832,44 @@ unsafe extern "system" fn control_proc(
     _id: usize,
     data: usize,
 ) -> isize {
-    if !matches!(
+    // Use the same set for the fast exit and the rebind guard. Otherwise
+    // a Rich Edit query can reach the outgoing document via DefSubclassProc.
+    let reads_document = matches!(
         msg,
-        WM_SIZE
-            | WM_PAINT
-            | WM_ERASEBKGND
-            | WM_GETTEXT
+        WM_GETTEXT
             | WM_GETTEXTLENGTH
             | WM_GETOBJECT
-            | WM_TIMER
-            | WM_SETFOCUS
             | WM_COPY
-            | WM_RBUTTONDOWN
-            | WM_NCLBUTTONDOWN
-            | WM_PRINT
+            | EM_GETLINE
+            | EM_GETSELTEXT
+            | EM_STREAMOUT
+            | EM_GETTEXTRANGE
+            | EM_GETTEXTEX
+            | EM_GETTEXTLENGTHEX
             | WM_PRINTCLIENT
-            | WM_CONTEXTMENU
-            | WM_VSCROLL
-            | WM_MOUSEWHEEL
-            | WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | WM_KEYUP
-            | WM_KEYDOWN
-            | WM_CAPTURECHANGED
-            | WM_CHAR
-    ) {
+            | WM_PRINT
+    );
+    if !reads_document
+        && !matches!(
+            msg,
+            WM_SIZE
+                | WM_PAINT
+                | WM_ERASEBKGND
+                | WM_TIMER
+                | WM_SETFOCUS
+                | WM_RBUTTONDOWN
+                | WM_NCLBUTTONDOWN
+                | WM_CONTEXTMENU
+                | WM_VSCROLL
+                | WM_MOUSEWHEEL
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_KEYUP
+                | WM_KEYDOWN
+                | WM_CAPTURECHANGED
+                | WM_CHAR
+        )
+    {
         return unsafe { DefSubclassProc(hwnd, msg, w, l) };
     }
     // Pin the state until DefSubclassProc returns; nested messages can close
@@ -868,17 +881,14 @@ unsafe extern "system" fn control_proc(
     };
     if let Ok(mut s) = state.try_borrow_mut() {
         if s.rebind {
-            match msg {
-                WM_GETTEXT | WM_GETTEXTLENGTH | WM_GETOBJECT | WM_COPY | EM_GETLINE
-                | EM_GETSELTEXT | EM_STREAMOUT | EM_GETTEXTRANGE | EM_GETTEXTEX
-                | EM_GETTEXTLENGTHEX | WM_PRINTCLIENT | WM_PRINT => return 0,
-                WM_PAINT => {
-                    unsafe {
-                        windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, null());
-                    }
-                    return 0;
+            if reads_document {
+                return 0;
+            }
+            if msg == WM_PAINT {
+                unsafe {
+                    windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, null());
                 }
-                _ => {}
+                return 0;
             }
         }
         if s.stream.active() {
@@ -1233,6 +1243,27 @@ impl Drop for LogView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebinding_does_not_expose_the_previous_native_line() {
+        // A message-only parent keeps the control off the desktop.
+        let mut log = LogView::new(HWND_MESSAGE, 2000);
+        let hwnd = log.hwnd();
+        assert!(!hwnd.is_null());
+        let line_len = || {
+            let mut buf = [0u16; 32];
+            buf[0] = buf.len() as u16;
+            send(hwnd, EM_GETLINE, 0, buf.as_mut_ptr() as isize)
+        };
+        send(hwnd, WM_SETTEXT, 0, w!("previous") as isize);
+        assert!(line_len() > 0);
+        log.reset_view();
+        assert_eq!(line_len(), 0);
+        assert_eq!(send(hwnd, WM_GETTEXTLENGTH, 0, 0), 0);
+        log.finish_rebind();
+        send(hwnd, WM_SETTEXT, 0, w!("current") as isize);
+        assert!(line_len() > 0);
+    }
 
     fn compare_with_full_scan(s: &State) {
         let source: String = s.history.blocks.iter().map(|b| b.text.as_str()).collect();

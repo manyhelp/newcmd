@@ -170,6 +170,38 @@ def cancelled(binary):
                   flush=True)
 
 
+def cancelled_after_exit(binary):
+    with instance(binary, [dict(start_delay_secs=1)]) as (win, _):
+        script = Path(win.panes[0]['script'])
+        script.write_text("""from pathlib import Path
+folder = Path(__file__).parent
+run = 1 + len(list(folder.glob('*.started')))
+(folder / f'{run}.started').touch()
+print(f'RUN-{run}', flush=True)
+""", encoding='utf-8')
+
+        def log():
+            return log_text(win.app, gui.GetDlgItem(win.main, LOG_IDS[0]))
+
+        win.command(ALL_START)
+        wait_for(win.app, lambda: 'RUN-1' in log() and not win.app.children(), 'first exit')
+        time.sleep(.35)  # Allow both output pipes to drain before the next start.
+        win.command(ALL_START)
+        wait_for(win.app, lambda: '延迟启动' in log(), 'second launch pending')
+        win.command(ALL_STOP)
+        wait_for(win.app, lambda: '已取消等待启动' in log(), 'delay cancelled')
+        win.command(1009)
+        wait_for(win.app, lambda: not main_window(win.app), 'tray hide')
+        time.sleep(1.1)  # Past the cancelled launch deadline.
+        send(win.app, win.main, 0x8000 + 17, 0, (1 << 16) | 0x400)
+        wait_for(win.app, lambda: win.controls(1), 'tray restore')
+        require('已取消等待启动' in log() and 'RUN-' not in log(), 'Old run replayed after cancel')
+        win.command(ALL_START)
+        wait_for(win.app, lambda: 'RUN-2' in log() and not win.app.children(), 'fresh run')
+        require(log().split() == ['RUN-2'], 'Stale or duplicated output on rerun')
+        print('PASS cancel after exit, tray restore and fresh rerun', flush=True)
+
+
 def timed_out(binary):
     with endpoint('unavailable') as api:
         settings = [dict(ready_url=api.url, wait_timeout_secs=2)]
@@ -192,4 +224,5 @@ def timed_out(binary):
 if __name__ == '__main__':
     ordered(sys.argv[1])
     cancelled(sys.argv[1])
+    cancelled_after_exit(sys.argv[1])
     timed_out(sys.argv[1])
