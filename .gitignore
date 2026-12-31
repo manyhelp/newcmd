@@ -1,0 +1,13 @@
+/target/
+/NewCmd.exe
+/workspaces.json
+*.lnk
+*.bak
+/*.running
+/.NewCmd-*.tmp
+/workspaces.json.*
+/gen/
+/tests/__pycache__/
+/tests/perf-*/
+/tests/native-*/
+/tests/native-*.png

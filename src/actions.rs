@@ -1,0 +1,576 @@
+use super::*;
+pub(super) use crate::selection::TabSelection;
+use dialogs::TabEdit;
+
+pub(super) const SAVE_ACTIVE: usize = 8;
+const SAVE_DELAY_MS: u32 = 200;
+
+fn new_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "n{:x}-{:x}-{:x}",
+        now_ms(),
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+impl App {
+    pub(super) fn current_mut(&mut self, id: i32) -> Option<&mut Session> {
+        let i = usize::try_from(id.checked_sub(2000)? / 100).ok()?;
+        let pane = self.tab().panes.get(i)?.id.clone();
+        self.panes.get_mut(&pane)
+    }
+    pub(super) unsafe fn save(&mut self, cfg: Config) {
+        // Only one writer may use the atomic replacement file. An explicit
+        // edit includes the current selection and supersedes any older write.
+        // Never wait for disk IO while holding a workspace or process lock.
+        let _ = self.selection.join(&self.cfg.active);
+        // A script may exit while the modal editor is open. Retire exactly the
+        // same sessions as the host, even if the UI hasn't polled the exit yet.
+        let removed = match self.backend.save(cfg.clone(), &mut self.live_edits) {
+            Ok(removed) => removed,
+            Err(e) => {
+                self.alert(&e);
+                return;
+            }
+        };
+        KillTimer(self.window, SAVE_ACTIVE);
+        self.selection = TabSelection::default();
+        for id in removed {
+            self.panes.remove(&id);
+        }
+        let changed_layout = self.cfg.active != cfg.active
+            || self.tab().layout != cfg.tabs.iter().find(|t| t.id == cfg.active).unwrap().layout;
+        if self.cfg.history_kib != cfg.history_kib {
+            let limit = cfg.history_kib * 1024;
+            self.backend.host.set_history_limit(limit);
+            for s in self.panes.values_mut() {
+                if let Some(w) = s.widgets.as_mut() {
+                    w.log.set_history_limit(limit);
+                }
+            }
+        }
+        let resize = self.cfg.font_size != cfg.font_size || self.cfg.gpu_logs != cfg.gpu_logs;
+        self.cfg = cfg;
+        if resize {
+            for s in self.panes.values_mut() {
+                if let Some(w) = &mut s.widgets {
+                    w.log.set_gpu(self.cfg.gpu_logs);
+                    w.log.set_font(self.cfg.font_size, self.dpi);
+                }
+            }
+        }
+        if changed_layout {
+            self.zoom = None;
+            self.hot = 0;
+        }
+        self.relayout();
+    }
+    pub(super) fn shift_tabs(&mut self, d: i32) {
+        let first = (self.tab_start as i32 + d).clamp(
+            0,
+            self.cfg.tabs.len().saturating_sub(self.tab_capacity()) as i32,
+        ) as usize;
+        if first != self.tab_start {
+            self.tab_start = first;
+            self.hot = 0;
+            self.press = 0;
+            self.repaint_tabs();
+        }
+    }
+    unsafe fn activate_tab(&mut self, index: usize) {
+        let Some(t) = self.cfg.tabs.get(index) else {
+            return;
+        };
+        if t.id == self.cfg.active {
+            self.reveal_tab();
+            self.repaint_tabs();
+        } else {
+            self.selection.begin(&self.cfg.active);
+            self.cfg.active.clone_from(&t.id);
+            self.backend
+                .workspace
+                .lock()
+                .unwrap()
+                .config
+                .active
+                .clone_from(&t.id);
+            self.zoom = None;
+            self.hot = 0;
+            self.relayout();
+            if SetTimer(self.window, SAVE_ACTIVE, SAVE_DELAY_MS, None) == 0 {
+                self.flush_selection();
+            }
+        }
+    }
+    pub(super) unsafe fn save_selection(&mut self) {
+        match self.selection.tick(&self.cfg, &self.backend.file) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => self.note(&format!("当前标签未保存 · {error}")),
+        }
+        KillTimer(self.window, SAVE_ACTIVE);
+    }
+    pub(super) unsafe fn flush_selection(&mut self) {
+        KillTimer(self.window, SAVE_ACTIVE);
+        if let Err(error) = self.selection.flush(&self.cfg, &self.backend.file) {
+            self.alert(&format!("当前标签未保存 · {error}"));
+        }
+    }
+    unsafe fn choose_tab(&mut self) {
+        let Some(anchor) = self
+            .hits
+            .iter()
+            .find(|h| h.cmd == TAB_LIST)
+            .map(|h| h.pos.rect(self.dpi))
+        else {
+            return;
+        };
+        let mut point = POINT {
+            x: anchor.right,
+            y: anchor.bottom,
+        };
+        if ClientToScreen(self.window, &mut point) == 0 {
+            return;
+        }
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            self.note("无法打开标签列表");
+            return;
+        }
+        for (i, tab) in self.cfg.tabs.iter().enumerate() {
+            let title = tab
+                .name
+                .replace('&', "&&")
+                .replace(['\r', '\n', '\t', '\0'], " ");
+            let label = wide(&format!("{}    {}", i + 1, title));
+            let flags = if tab.id == self.cfg.active {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            if AppendMenuW(menu, MF_STRING | flags, i + 1, label.as_ptr()) == 0 {
+                DestroyMenu(menu);
+                self.note("无法创建标签列表");
+                return;
+            }
+        }
+        let result = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_WORKAREA,
+            point.x,
+            point.y,
+            0,
+            self.window,
+            null(),
+        );
+        DestroyMenu(menu);
+        self.hot = 0;
+        self.press = 0;
+        if result > 0 {
+            self.activate_tab(result as usize - 1);
+        }
+        // Nested menu loops can consume paint messages while App is borrowed.
+        self.repaint();
+    }
+    pub(super) unsafe fn start_automatic(&mut self) {
+        let targets: Vec<_> = self.cfg.automatic().cloned().collect();
+        if targets.is_empty() {
+            return;
+        }
+        for pane in targets {
+            self.start(&pane, false);
+        }
+        self.poll();
+        self.repaint();
+    }
+
+    unsafe fn start(&mut self, p: &Pane, restart: bool) {
+        if p.script.is_empty() {
+            return;
+        }
+        let reserved = self
+            .backend
+            .reserve(&p.id, restart, &self.live_edits, |id| {
+                self.panes.get(id).is_some_and(|s| s.pending)
+            });
+        let s = self.panes.entry(p.id.clone()).or_default();
+        let pane = match reserved {
+            Ok(pane) => pane,
+            Err(err) => {
+                if !s.active() {
+                    s.state = "failed";
+                    s.code = None;
+                    s.message(&err, "err");
+                }
+                self.note(&err);
+                return;
+            }
+        };
+        s.pending = true;
+        s.blank = false;
+        s.query.clear();
+        s.state = "starting";
+        s.code = None;
+        s.pid = None;
+        if let Some(w) = s.widgets.as_mut() {
+            w.input_enabled(false);
+            w.log.set_filter("");
+            w.log.follow();
+            SetWindowTextW(w.search, wide("").as_ptr());
+        }
+        if pane.gated() {
+            let upstream = self
+                .cfg
+                .panes()
+                .find(|p| p.id == pane.depends_on)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            s.state = "waiting";
+            s.message("正在等待启动条件…", "system");
+            // poll() after a command or automatic batch schedules one pass
+            // for all newly queued jobs, independent of configuration order.
+            self.startup.push(pane, restart, upstream);
+        } else {
+            self.dispatch(pane, restart, None);
+        }
+    }
+
+    pub(super) unsafe fn advance_startup(&mut self) {
+        use crate::sequence::Event;
+        let now = Instant::now();
+        let mut events = self
+            .startup
+            .tick(now, |id| self.backend.host.running_pid(id));
+        let visible = !self.hidden && IsIconic(self.window) == 0;
+        let next = self.startup.next_wake(now, |id| {
+            visible
+                && self
+                    .panes
+                    .get(id)
+                    .and_then(|s| s.widgets.as_ref())
+                    .is_some_and(|w| w.shown)
+        });
+        if let Some(at) = next {
+            // Round up. A stale message or an early Windows timer can never
+            // authorize a launch, because tick rechecks its monotonic deadline.
+            let left = at.saturating_duration_since(Instant::now());
+            let ms = left
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .clamp(1, i32::MAX as u128) as u32;
+            if SetTimer(self.window, STARTUP, ms, None) == 0 {
+                KillTimer(self.window, STARTUP);
+                events.extend(self.startup.timer_failed());
+            }
+        } else {
+            KillTimer(self.window, STARTUP);
+        }
+        if events.is_empty() {
+            return;
+        }
+        let mut failed = false;
+        for event in events {
+            match event {
+                Event::Status(id, message) => {
+                    if let Some(session) = self.panes.get_mut(&id) {
+                        session.message(&message, "system");
+                    }
+                }
+                Event::Complete(job, Ok(())) => self.dispatch(job.pane, job.restart, job.upstream),
+                Event::Complete(job, Err(reason)) => {
+                    failed = true;
+                    self.backend
+                        .workspace
+                        .lock()
+                        .unwrap()
+                        .launching
+                        .remove(&job.pane.id);
+                    let _ = self.tx.send((job.pane.id, Err(reason)));
+                }
+            }
+        }
+        if failed {
+            self.poll();
+        }
+        self.repaint();
+    }
+
+    unsafe fn dispatch(&mut self, pane: Pane, restart: bool, upstream: Option<u32>) {
+        let id = pane.id.clone();
+        let s = self.panes.get_mut(&id).unwrap();
+        s.state = "starting";
+        s.message("正在准备运行环境…", "system");
+        let ctrl = self.backend.clone();
+        let tx = self.tx.clone();
+        let handle = self.window as isize;
+        if let Err(error) = std::thread::Builder::new()
+            .name("launch".into())
+            .spawn(move || {
+                let result = ctrl.launch_reserved(&pane, restart, upstream);
+                let _ = tx.send((pane.id, result));
+                // The application owns the channel. No heap pointer is sent to the window.
+                PostMessageW(handle as HWND, DONE, 0, 0);
+            })
+        {
+            self.backend.workspace.lock().unwrap().launching.remove(&id);
+            s.pending = false;
+            s.state = "failed";
+            s.message(&format!("启动失败 · {error}"), "err");
+        }
+    }
+    unsafe fn stop(&mut self, p: &Pane) {
+        if let Some(s) = self.panes.get_mut(&p.id)
+            && s.active()
+        {
+            if self.startup.cancel(&p.id) {
+                self.backend
+                    .workspace
+                    .lock()
+                    .unwrap()
+                    .launching
+                    .remove(&p.id);
+                if self.startup.is_empty() {
+                    KillTimer(self.window, STARTUP);
+                }
+                s.pending = false;
+                if !self.backend.host.active(&p.id) {
+                    s.state = "stopped";
+                    s.message("已取消等待启动", "system");
+                    return;
+                }
+            }
+            s.state = "stopping";
+            if let Some(w) = s.widgets.as_mut() {
+                w.input_enabled(false);
+            }
+            if let Err(e) = self.backend.stop(&p.id) {
+                self.note(&e);
+            }
+        }
+    }
+    unsafe fn edit_tab(&mut self, add: bool) {
+        let mut cfg = self.cfg.clone();
+        let index = self.index();
+        match dialogs::edit_tab(self.window, if add { None } else { Some(&cfg.tabs[index]) }) {
+            Some(TabEdit::Save(name, layout)) => {
+                if add {
+                    let tab = Tab::empty(new_id(), name, layout);
+                    cfg.active = tab.id.clone();
+                    cfg.tabs.push(tab);
+                } else {
+                    cfg.tabs[index].name = name;
+                    cfg.tabs[index].layout = layout;
+                }
+            }
+            Some(TabEdit::Delete) => {
+                if cfg.tabs.len() == 1 {
+                    self.note("请至少保留一个标签");
+                    return;
+                }
+                cfg.tabs.remove(index);
+                cfg.active = cfg.tabs[index.min(cfg.tabs.len() - 1)].id.clone();
+            }
+            None => return,
+        }
+        self.save(cfg);
+    }
+    unsafe fn send(&mut self, p: &Pane) {
+        let Some(w) = self.panes.get(&p.id).and_then(|s| s.widgets.as_ref()) else {
+            return;
+        };
+        if !w.input_active {
+            return;
+        }
+        let text = read_text(w.input);
+        if let Err(e) = self.backend.host.input(&p.id, text) {
+            self.note(&e)
+        } else {
+            SetWindowTextW(w.input, wide("").as_ptr());
+            SetFocus(w.input);
+        }
+    }
+    pub(super) unsafe fn command(&mut self, id: i32) {
+        // Nested modal message loops keep App borrowed. Commit a pending
+        // selection before entering one, including for a cancelled edit.
+        if matches!(id, 1000..=1002 | TAB_LIST | 2006 | 2106 | 2206 | 2306) {
+            self.flush_selection();
+        }
+        match id {
+            1000 | 1001 => self.edit_tab(id == 1000),
+            1002 => {
+                if let Some(cfg) = dialogs::display_options(self.window, &self.cfg) {
+                    self.save(cfg);
+                }
+            }
+            1003 | 1004 => {
+                for pane in self.visible() {
+                    if id == 1003 {
+                        if !self.busy(&pane.id) {
+                            self.start(&pane, false)
+                        }
+                    } else {
+                        self.stop(&pane)
+                    }
+                }
+            }
+            1010 | 1011 | 1005 | 1006 => {
+                let layout = match id {
+                    1010 => 1,
+                    1011 => 2,
+                    1005 => 3,
+                    _ => 4,
+                };
+                if self.tab().layout == layout {
+                    if self.zoom.take().is_some() {
+                        self.relayout();
+                    }
+                    return;
+                }
+                let mut cfg = self.cfg.clone();
+                cfg.tabs[self.index()].layout = layout;
+                self.save(cfg);
+            }
+            1009 => {
+                self.background();
+                return;
+            }
+            1007 => self.shift_tabs(-1),
+            1008 => self.shift_tabs(1),
+            TAB_LIST => self.choose_tab(),
+            TAB_CMD..=i32::MAX => self.activate_tab((id - TAB_CMD) as usize),
+            1100..=1999 => self.activate_tab((id - 1100) as usize),
+            2000..=2399 => {
+                let i = ((id - 2000) / 100) as usize;
+                if i >= self.tab().layout {
+                    return;
+                }
+                let p = self.tab().panes[i].clone();
+                match id % 100 {
+                    3 => self.send(&p),
+                    12 => self.stop(&p),
+                    13 => {
+                        if !self.busy(&p.id) {
+                            self.start(&p, false)
+                        }
+                    }
+                    4 => {
+                        if self.busy(&p.id) {
+                            self.stop(&p)
+                        } else {
+                            self.start(&p, false)
+                        }
+                    }
+                    5 => {
+                        if self.panes.get(&p.id).is_some_and(|s| s.state == "running") {
+                            self.start(&p, true)
+                        }
+                    }
+                    6 => {
+                        if self
+                            .panes
+                            .get(&p.id)
+                            .is_some_and(|s| s.pending || s.state == "stopping")
+                        {
+                            self.note("正在启动或停止，请稍后再配置")
+                        } else if let Some(new) =
+                            dialogs::edit_pane(self.window, &p, &self.cfg, self.busy(&p.id))
+                            && new != p
+                        {
+                            let mut cfg = self.cfg.clone();
+                            cfg.tabs[self.index()].panes[i] = new;
+                            self.save(cfg);
+                            if self.live_edits.contains_key(&p.id) {
+                                self.note("新配置已保存，下次启动生效。当前任务继续运行。");
+                            }
+                        }
+                    }
+                    7 => {
+                        if self.tab().layout == 1 {
+                            return;
+                        }
+                        self.zoom = if self.zoom == Some(i) { None } else { Some(i) };
+                        self.hot = 0;
+                        self.relayout();
+                    }
+                    8 => {
+                        if let Some(s) = self.panes.get_mut(&p.id)
+                            && let Some(w) = s.widgets.as_mut()
+                        {
+                            s.search = !s.search;
+                            if !s.search {
+                                w.log.set_filter("");
+                                SetWindowTextW(w.search, wide("").as_ptr());
+                            }
+                            let focus = if s.search { w.search } else { w.log.hwnd() };
+                            self.relayout();
+                            SetFocus(focus);
+                        }
+                    }
+                    9 => {
+                        if let Some(w) = self.panes.get(&p.id).and_then(|s| s.widgets.as_ref()) {
+                            let result = copy(self.window, &w.log.text());
+                            self.note(result.err().as_deref().unwrap_or("日志已复制"));
+                        }
+                    }
+                    10 | 11 => {
+                        if let Some(s) = self.panes.get_mut(&p.id)
+                            && let Some(w) = s.widgets.as_mut()
+                        {
+                            if id % 100 == 10 {
+                                s.cleared = s.cursor;
+                                self.backend.host.clear_through(&p.id, s.cursor);
+                                s.message_text = None;
+                                s.blank = true;
+                                w.log.clear()
+                            } else {
+                                w.log.follow();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.poll();
+    }
+    pub(super) unsafe fn key(&mut self, m: &MSG) -> bool {
+        let code = m.wParam as u16;
+        if code == VK_ESCAPE && self.drag.is_some() {
+            self.cancel_drag();
+            return true;
+        }
+        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        let child = GetDlgCtrlID(m.hwnd);
+        let pane_id = (2000..2400).contains(&child).then_some(child - child % 100);
+        if pane_id.is_some() && IsWindowVisible(m.hwnd) == 0 {
+            return false;
+        }
+        let n = self.cfg.tabs.len();
+        let command = match (code, ctrl) {
+            (0x54, true) => 1000,
+            (0x4d, true) => 1009,
+            (VK_TAB, true) => TAB_CMD + ((self.index() + if shift { n - 1 } else { 1 }) % n) as i32,
+            (0x41, true) if pane_id.is_some() && child % 100 != 0 => {
+                SendMessageW(m.hwnd, EM_SETSEL, 0, -1);
+                return true;
+            }
+            (0x46, true) => pane_id.unwrap_or(2000 + self.zoom.unwrap_or(0) as i32 * 100) + 8,
+            (VK_ESCAPE, _) if pane_id.is_some() && child % 100 == 2 => child + 6,
+            (VK_ESCAPE, _) if self.zoom.is_some() => 2007 + 100 * self.zoom.unwrap() as i32,
+            (VK_RETURN, _) if pane_id.is_some() && child % 100 == 1 => child + 2,
+            (VK_TAB, false) => {
+                let next = GetNextDlgTabItem(self.window, m.hwnd, shift as i32);
+                if !next.is_null() {
+                    SetFocus(next);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        PostMessageW(self.window, CMD, command as usize, 0);
+        true
+    }
+}
