@@ -3,7 +3,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    config::{Config, HISTORY_KIB, Pane, Tab, TaskKind, UserSite, clean_target},
+    config::{Config, HISTORY_KIB, Pane, Schedule, Tab, TaskKind, UserSite, clean_target},
     draw,
     python::{self, Interpreter},
 };
@@ -69,6 +69,16 @@ const READY_URL: i32 = 129;
 const READY_JSON_ARRAY: i32 = 130;
 const WAIT_TIMEOUT: i32 = 131;
 const CLEAR_CONDITIONS: i32 = 132;
+const SCHEDULE_MODE: i32 = 133;
+const SCHEDULE_TIME: i32 = 134;
+const MONDAY: i32 = 135;
+const SUNDAY: i32 = MONDAY + 6;
+const STOP_MODE: i32 = 142;
+const STOP_TIME: i32 = 143;
+const STOP_MONDAY: i32 = 144;
+const STOP_SUNDAY: i32 = STOP_MONDAY + 6;
+const WEEKDAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+const SCHEDULE_MODES: [&str; 3] = ["关闭", "每天", "每周"];
 const TASK_WIDTH: i32 = 628;
 const TASK_HEIGHT: i32 = 532;
 const PYTHON_ROWS: i32 = 162;
@@ -189,6 +199,55 @@ fn seconds(s: &str, label: &str, min: u32) -> Result<u32, String> {
         .ok()
         .filter(|value| (min..=86400).contains(value) && s.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| format!("{label}请输入 {min} 到 86400 之间的整数秒。"))
+}
+
+// Both rows share one editor implementation but keep independent drafts.
+struct ScheduleRow {
+    mode: i32,
+    time: i32,
+    monday: i32,
+    title: &'static str,
+    hint: &'static str,
+}
+
+impl ScheduleRow {
+    fn days(&self) -> std::ops::Range<i32> {
+        self.monday..self.monday + WEEKDAYS.len() as i32
+    }
+}
+
+const START_ROW: ScheduleRow = ScheduleRow {
+    mode: SCHEDULE_MODE,
+    time: SCHEDULE_TIME,
+    monday: MONDAY,
+    title: "定时启动",
+    hint: "09:00",
+};
+const STOP_ROW: ScheduleRow = ScheduleRow {
+    mode: STOP_MODE,
+    time: STOP_TIME,
+    monday: STOP_MONDAY,
+    title: "定时停止",
+    hint: "18:00",
+};
+
+fn schedule_mode(schedule: &Schedule) -> usize {
+    if schedule.weekdays.is_empty() { 1 } else { 2 }
+}
+
+fn startup_caption(pane: &Pane) -> String {
+    match (&pane.schedule, &pane.stop_schedule) {
+        (Some(start), Some(stop)) => format!("启 {} 停 {}", start.time, stop.time),
+        (Some(schedule), None) => {
+            let mode = SCHEDULE_MODES[schedule_mode(schedule)];
+            format!("条件 · {mode} {}", schedule.time)
+        }
+        (None, Some(schedule)) => {
+            let mode = SCHEDULE_MODES[schedule_mode(schedule)];
+            format!("停止 · {mode} {}", schedule.time)
+        }
+        (None, None) => "启动条件与定时…".into(),
+    }
 }
 
 // Both building the list and reading it back use this immutable snapshot.
@@ -489,12 +548,15 @@ impl<'a> Form<'a> {
         );
     }
     unsafe fn checkbox(&self, id: i32, label: &str, x: i32, y: i32, on: bool) {
+        self.checkbox_in(id, label, [x, y, 195], on);
+    }
+    unsafe fn checkbox_in(&self, id: i32, label: &str, [x, y, width]: [i32; 3], on: bool) {
         let h = self.child(
             id,
             w!("BUTTON"),
             label,
             WS_TABSTOP | (BS_AUTOCHECKBOX | BS_NOTIFY) as u32,
-            [x, y, 195, 24],
+            [x, y, width, 24],
         );
         checkbox::install(h);
         self.check(id, on);
@@ -502,12 +564,12 @@ impl<'a> Form<'a> {
     unsafe fn init(&self) {
         let (caption, w, h, remove) = match self.body {
             Body::Font(..) => ("显示、日志与托盘设置", 446, 312, None),
-            Body::Startup(..) => ("启动条件", 548, 284, None),
+            Body::Startup(..) => ("启动条件", 548, 448, None),
             Body::Task(p, _, running) => (
                 if p.script.is_empty() {
                     "添加任务"
                 } else if running {
-                    "启动配置 · 下次启动生效"
+                    "启动配置 · 新命令下次启动生效"
                 } else {
                     "启动配置"
                 },
@@ -626,14 +688,17 @@ impl<'a> Form<'a> {
                 } else if p.script.is_empty() {
                     self.label(AUTO_START, "启动方式", 16, h - 42, 94);
                 }
-                self.checkbox(
+                self.checkbox_in(
                     AUTO_START,
                     "随 NewCmd 自动启动",
-                    140,
-                    h - 42,
+                    [140, h - 42, 167],
                     p.auto_start && !p.script.is_empty(),
                 );
-                self.button(START_CONDITIONS, "启动条件…", [338, h - 44, 92, 29]);
+                self.button(
+                    START_CONDITIONS,
+                    &startup_caption(p),
+                    [311, h - 44, 121, 29],
+                );
             }
         }
         if let Some(label) = remove {
@@ -722,26 +787,91 @@ impl<'a> Form<'a> {
         self.label(WAIT_TIMEOUT, "秒", 472, 117, 40);
         self.label(
             START_DELAY,
-            "所选任务运行且接口就绪后，再延迟指定秒数。填 0 表示不延迟。",
+            "所选任务运行且接口就绪后开始延迟。没有等待条件时直接计时。",
             16,
             153,
             w - 32,
         );
         self.label(
             WAIT_TIMEOUT,
-            "不选任务且地址留空时，直接开始计时。等待超时会取消本次启动。",
+            "手动、自启和定时启动都遵守以上条件。等待超时会取消本次启动。",
             16,
             178,
             w - 32,
         );
+        self.schedule_fields(&START_ROW, 212, p.schedule.as_ref());
+        self.schedule_fields(&STOP_ROW, 278, p.stop_schedule.as_ref());
         self.label(
-            IDOK,
-            "适用于自动和手动启动。点「确定」返回后，请保存任务配置。",
+            STOP_MODE,
+            "到点停止本窗格的任务或取消等待，手动启动和收起的任务也适用。",
             16,
-            203,
+            344,
             w - 32,
         );
-        self.button(CLEAR_CONDITIONS, "清空条件", [16, h - 44, 96, 29]);
+        self.label(
+            IDOK,
+            "托盘运行时定时仍生效，错过不补。点「确定」返回后请保存任务配置。",
+            16,
+            369,
+            w - 32,
+        );
+        self.button(CLEAR_CONDITIONS, "清空条件与定时", [16, h - 44, 120, 29]);
+    }
+
+    unsafe fn schedule_fields(&self, row: &ScheduleRow, y: i32, schedule: Option<&Schedule>) {
+        self.label(row.mode, row.title, 16, y, 88);
+        self.combo(row.mode, 112, y - 1, 132, &SCHEDULE_MODES, 0);
+        self.label(row.time, "本机时间", 280, y, 86);
+        self.edit(row.time, "", row.hint, [369, y, 95, 25]);
+        self.label(row.time, "HH:MM", 472, y, 60);
+        self.label(row.monday, "星期（多选）", 16, y + 33, 88);
+        for (id, label) in row.days().zip(WEEKDAYS) {
+            self.checkbox_in(id, label, [112 + 60 * (id - row.monday), y + 33, 58], false);
+        }
+        self.set_schedule(row, schedule);
+    }
+
+    unsafe fn set_schedule(&self, row: &ScheduleRow, schedule: Option<&Schedule>) {
+        self.select(row.mode, schedule.map_or(0, schedule_mode));
+        self.set(row.time, schedule.map_or("", |s| s.time.as_str()));
+        for id in row.days() {
+            let day = (id - row.monday + 1) as u8;
+            self.check(id, schedule.is_some_and(|s| s.weekdays.contains(&day)));
+        }
+        self.update_schedule_fields(row);
+    }
+
+    unsafe fn update_schedule_fields(&self, row: &ScheduleRow) {
+        // Keep edits when switching modes, but save only the enabled fields.
+        let mode = self.selected(row.mode);
+        EnableWindow(self.item(row.time), (mode != 0).into());
+        for id in row.days() {
+            EnableWindow(self.item(id), (mode == 2).into());
+        }
+    }
+
+    unsafe fn read_schedule(&self, row: &ScheduleRow) -> Result<Option<Schedule>, String> {
+        let weekdays = match self.send(row.mode, CB_GETCURSEL, 0, 0) {
+            0 => return Ok(None),
+            1 => Vec::new(),
+            2 => {
+                let days: Vec<_> = row
+                    .days()
+                    .filter(|&id| self.checked(id))
+                    .map(|id| (id - row.monday + 1) as u8)
+                    .collect();
+                // An empty list means daily, never an incomplete weekly selection.
+                if days.is_empty() {
+                    return Err(format!("每周{}请至少选择一天。", row.title));
+                }
+                days
+            }
+            _ => return Err(format!("请选择{}方式。", row.title)),
+        };
+        Ok(Some(Schedule {
+            time: self.read(row.time).trim().to_owned(),
+            weekdays,
+        }))
     }
 
     unsafe fn update_json_option(&self) {
@@ -758,8 +888,11 @@ impl<'a> Form<'a> {
         // This modal edits a draft. Closing either form with Cancel discards its changes.
         let draft = self.output.borrow().as_ref().unwrap_or(original).clone();
         let dialog = Form::new(self.h(), Body::Startup(&draft, cfg));
-        if dialog.open() == IDOK {
-            self.output.replace(dialog.output.take());
+        if dialog.open() == IDOK
+            && let Some(accepted) = dialog.output.take()
+        {
+            self.set(START_CONDITIONS, &startup_caption(&accepted));
+            self.output.replace(Some(accepted));
         }
     }
 
@@ -1359,6 +1492,8 @@ impl<'a> Form<'a> {
                 draft.ready_url = self.read(READY_URL).trim().to_owned();
                 draft.ready_json_array =
                     !draft.ready_url.is_empty() && self.checked(READY_JSON_ARRAY);
+                draft.schedule = self.read_schedule(&START_ROW)?;
+                draft.stop_schedule = self.read_schedule(&STOP_ROW)?;
                 draft.validate_options()?;
                 // Check for dependency cycles before the dialog closes, so an
                 // invalid choice never discards other edits in the task form.
@@ -1510,6 +1645,8 @@ impl<'a> Form<'a> {
             }
             (START_CONDITIONS, BN_CLICKED) => self.edit_startup(),
             (READY_URL, EN_CHANGE) => self.update_json_option(),
+            (SCHEDULE_MODE, CBN_SELCHANGE) => self.update_schedule_fields(&START_ROW),
+            (STOP_MODE, CBN_SELCHANGE) => self.update_schedule_fields(&STOP_ROW),
             (CLEAR_CONDITIONS, BN_CLICKED) => {
                 self.select(DEPENDS_ON, 0);
                 self.set(READY_URL, "");
@@ -1517,6 +1654,8 @@ impl<'a> Form<'a> {
                 self.update_json_option();
                 self.set(START_DELAY, "0");
                 self.set(WAIT_TIMEOUT, &Pane::default().wait_timeout_secs.to_string());
+                self.set_schedule(&START_ROW, None);
+                self.set_schedule(&STOP_ROW, None);
             }
             (PICK_TARGET, BN_CLICKED) => self.browse(false),
             (PICK_PYTHON, BN_CLICKED) => self.browse(true),
@@ -1692,7 +1831,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CTLCOLORDLG => d.theme.bg as isize,
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let input = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX)
-                || GetDlgCtrlID(lp as HWND) == ROOT;
+                || matches!(GetDlgCtrlID(lp as HWND), ROOT | SCHEDULE_TIME | STOP_TIME);
             SetBkColor(wp as HDC, if input { INPUT } else { BG });
             SetTextColor(wp as HDC, TEXT);
             if input {
@@ -1718,6 +1857,28 @@ mod tests {
             assert_eq!(task_kind(i), kind);
         }
         assert_eq!(TASK_TYPES.len(), 3);
+    }
+
+    #[test]
+    fn startup_button_shows_the_saved_frequency_and_time() {
+        let mut pane = Pane::default();
+        assert_eq!(startup_caption(&pane), "启动条件与定时…");
+        pane.schedule = Some(Schedule {
+            time: "09:05".into(),
+            weekdays: vec![],
+        });
+        assert_eq!(startup_caption(&pane), "条件 · 每天 09:05");
+        pane.schedule.as_mut().unwrap().weekdays = vec![1, 3, 7];
+        assert_eq!(startup_caption(&pane), "条件 · 每周 09:05");
+        pane.stop_schedule = Some(Schedule {
+            time: "16:45".into(),
+            weekdays: vec![2, 4, 7],
+        });
+        assert_eq!(startup_caption(&pane), "启 09:05 停 16:45");
+        pane.schedule = None;
+        assert_eq!(startup_caption(&pane), "停止 · 每周 16:45");
+        pane.stop_schedule.as_mut().unwrap().weekdays.clear();
+        assert_eq!(startup_caption(&pane), "停止 · 每天 16:45");
     }
 
     #[test]

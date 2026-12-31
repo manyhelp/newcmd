@@ -17,6 +17,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 pub enum Action {
     Restore,
     Quit,
+    Menu(Option<(i32, i32)>),
 }
 
 pub struct Tray {
@@ -49,10 +50,10 @@ impl Tray {
         self.taskbar
     }
 
-    fn data(&self) -> NOTIFYICONDATAW {
+    fn data(hwnd: HWND) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
+            hWnd: hwnd,
             uID: ICON_ID,
             ..Default::default()
         }
@@ -61,7 +62,7 @@ impl Tray {
     pub fn add(&mut self, running: usize) -> bool {
         // Explorer forgets both the icon and protocol version on restart.
         // Retrying ADD is intentional, even if our count is unchanged.
-        let mut data = self.data();
+        let mut data = Self::data(self.hwnd);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = EVENT;
         data.szTip = tooltip(running);
@@ -88,7 +89,7 @@ impl Tray {
     pub fn remove(&mut self) {
         if self.running.take().is_some() {
             unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &self.data());
+                Shell_NotifyIconW(NIM_DELETE, &Self::data(self.hwnd));
             }
         }
     }
@@ -97,7 +98,7 @@ impl Tray {
         if self.running.is_none() || self.running == Some(running) {
             return;
         }
-        let mut data = self.data();
+        let mut data = Self::data(self.hwnd);
         data.uFlags = NIF_TIP | NIF_SHOWTIP;
         data.szTip = tooltip(running);
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
@@ -117,18 +118,19 @@ impl Tray {
         }
         match msg {
             WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => Some(Action::Restore),
-            WM_CONTEXTMENU if self.version4 => self.menu(Some(POINT {
-                x: w as i16 as i32,
-                y: (w >> 16) as i16 as i32,
-            })),
-            WM_RBUTTONUP if !self.version4 => self.menu(None),
+            WM_CONTEXTMENU if self.version4 => Some(Action::Menu(Some((
+                w as i16 as i32,
+                (w >> 16) as i16 as i32,
+            )))),
+            WM_RBUTTONUP if !self.version4 => Some(Action::Menu(None)),
             _ => None,
         }
     }
 
-    fn menu(&self, anchor: Option<POINT>) -> Option<Action> {
+    pub fn menu(hwnd: HWND, anchor: Option<(i32, i32)>) -> Option<Action> {
         unsafe {
-            let mut pos = anchor.unwrap_or_default();
+            let (x, y) = anchor.unwrap_or_default();
+            let mut pos = POINT { x, y };
             if (anchor.is_none() || (pos.x == -1 && pos.y == -1)) && GetCursorPos(&mut pos) == 0 {
                 return Some(Action::Restore);
             }
@@ -144,24 +146,24 @@ impl Tray {
                 return Some(Action::Restore);
             }
             SetMenuDefaultItem(menu, 1, 0);
-            SetForegroundWindow(self.hwnd);
+            SetForegroundWindow(hwnd);
             let selected = TrackPopupMenu(
                 menu,
                 TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_WORKAREA,
                 pos.x,
                 pos.y,
                 0,
-                self.hwnd,
+                hwnd,
                 null(),
             );
             DestroyMenu(menu);
             // Ensure clicking outside the menu dismisses it on subsequent calls.
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             match selected {
                 1 => Some(Action::Restore),
                 2 => Some(Action::Quit),
                 _ => {
-                    Shell_NotifyIconW(NIM_SETFOCUS, &self.data());
+                    Shell_NotifyIconW(NIM_SETFOCUS, &Self::data(hwnd));
                     None
                 }
             }

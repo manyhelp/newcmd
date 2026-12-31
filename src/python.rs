@@ -373,8 +373,10 @@ fn activate(root: &Path, target: &Path) -> Result<Environment, String> {
         .map_err(|_| "读取 Conda 环境超时")?
         .map_err(|e| format!("读取 Conda 环境失败：{e}"))?;
     let utf16: Vec<_> = data
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let text = String::from_utf16(&utf16).map_err(|_| "Conda 环境编码异常")?;
     let vars: Environment = text

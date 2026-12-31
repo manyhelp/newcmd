@@ -38,7 +38,30 @@ def run(binary):
         elems=ui.descendants(control_type='MenuItem')
         print('menu actions', [obj.window_text() for obj in elems],flush=True)
         assert len(elems)==2 and owns(app,m) and 'NewCmd' in elems[idx].window_text()
-        elems[idx].iface_invoke.Invoke()
+        # Some UIA providers dismiss TrackPopupMenu on Invoke without
+        # selecting anything. Target only this fixture's native popup, as
+        # in native_tabs, and verify the selection before pressing Enter.
+        hm=send(app,m,0x1E1)
+        state=bind('GetMenuState',C.c_uint,W.HMENU,C.c_uint,C.c_uint)
+        def highlighted():
+            require(owns(app,m) and window('#32768')==m,'lost private menu')
+            for pos in (0,2):
+                flags=state(hm,pos,wc.MF_BYPOSITION)
+                require(flags!=0xffffffff,'invalid menu handle')
+                if flags & wc.MF_HILITE:
+                    return pos
+            return None
+        want=(0,2)[idx]
+        for _ in range(2):
+            current=highlighted()
+            if current==want:
+                break
+            down=want==0 if current is None else current<want
+            key,scan=(wc.VK_DOWN,0x150) if down else (wc.VK_UP,0x148)
+            gui.PostMessage(m,wc.WM_KEYDOWN,key,(scan<<16)|1)
+            wait_for(app,lambda:highlighted()!=current,'menu highlight',3)
+        require(highlighted()==want,'incorrect menu selection')
+        gui.PostMessage(m,wc.WM_KEYDOWN,wc.VK_RETURN,(0x1c<<16)|1)
 
     try:
         h=wait_for(app,lambda:window(CLASS_NAME),'tray only')

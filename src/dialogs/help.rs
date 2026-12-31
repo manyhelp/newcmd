@@ -9,7 +9,7 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
             "给这组任务取个易认的名字，例如「日常服务」。改名不影响任务和启动顺序。"
         }
         (Body::Tab(_), OPTIONS) => {
-            "选择这个标签显示几个窗格。减屏会收起末尾的窗格，已运行的任务继续运行。收起的窗格不参与下次自动启动。"
+            "选择显示几个窗格。收起的任务继续运行，不参与自动或定时启动，已设的定时停止仍生效。"
         }
         (Body::Tab(_), DELETE_ACTION) => {
             "删除整个标签和其中的任务配置。请先停止该标签的任务。磁盘上的文件会保留。"
@@ -100,14 +100,14 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
             "只对这个任务生效，每行填写一个名称和值，例如 APP_MODE=demo。配置文件会明文保存，请勿填写密码或密钥。"
         }
         (Body::Task(..), AUTO_START) => {
-            "下次打开 NewCmd 时，自动启动这个任务。未勾选时可点 ▶ 手动运行。收起的窗格会跳过。"
+            "下次打开 NewCmd 时，自动启动这个任务。收起的窗格会跳过。取消勾选仍可定时或手动启动。"
         }
         (Body::Task(..), START_CONDITIONS) => {
-            "设置先等哪个任务、检查哪个接口，或延迟几秒再运行。自动和手动启动都会遵守这些条件。"
+            "分别设置每天或每周定时启动和停止。还可以设置启动前等待的任务、就绪地址和延迟秒数。"
         }
         (Body::Task(..), DELETE_ACTION) => "清空此窗格的任务设置，磁盘上的文件仍会保留。",
         (Body::Task(_, _, true), IDOK) => {
-            "保存新配置，当前进程继续运行。下次启动或重启这个任务时使用新配置。"
+            "保存时当前进程继续运行。定时停止对当前进程生效，修改后的命令在下次启动时使用。"
         }
         (Body::Task(..), IDOK) => "保存这个窗格的配置。想现在运行，请回到窗格点 ▶。",
 
@@ -126,11 +126,31 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
         (Body::Startup(..), WAIT_TIMEOUT) => {
             "等待上游和接口就绪的总时限，默认 120 秒，不含额外延迟。超时会取消本次启动，排查后可点 ▶ 重试。"
         }
-        (Body::Startup(..), CLEAR_CONDITIONS) => {
-            "清除等待任务、接口检查和延迟，保留自动启动开关。点「确定」后还需保存任务配置。"
+        (Body::Startup(..), SCHEDULE_MODE) => {
+            "每天或每周按本机时间启动。已收起或正在运行的任务会跳过。选「关闭」仅取消定时启动。"
         }
-        (Body::Startup(..), IDOK) => "将启动条件带回上一窗口。还需点「保存」才能写入配置文件。",
-        (Body::Startup(..), IDCANCEL) => "放弃这次对启动条件的修改，返回任务配置窗口。",
+        (Body::Startup(..), SCHEDULE_TIME) => {
+            "按本机 24 小时制输入时间，例如 09:00 或 18:30。到点后再按上方的等待条件和延迟启动。"
+        }
+        (Body::Startup(..), MONDAY..=SUNDAY) => {
+            "选择「每周」后，至少勾选一天。例如勾选周一至周五，每周这五天都会在同一时间尝试启动。"
+        }
+        (Body::Startup(..), STOP_MODE) => {
+            "到点执行本窗格的「停止」，包括子进程。若还在等待启动则取消等待。可单独启用，选「关闭」仅取消定时停止。"
+        }
+        (Body::Startup(..), STOP_TIME) => {
+            "按本机 24 小时制输入停止时间，例如 18:00。启动延迟不会推迟停止时间。同一天的启停时间不能相同。"
+        }
+        (Body::Startup(..), STOP_MONDAY..=STOP_SUNDAY) => {
+            "选择「每周」后，至少勾选一个停止日。跨天时按实际停止日选择，例如周五深夜启动，周六凌晨停止，请勾选周六。"
+        }
+        (Body::Startup(..), CLEAR_CONDITIONS) => {
+            "同时清除定时启动、定时停止、等待任务、接口检查和延迟，恢复默认超时。保留随 NewCmd 自动启动开关。"
+        }
+        (Body::Startup(..), IDOK) => {
+            "将启动条件和定时设置带回上一窗口。还需点「保存」才能写入配置文件。"
+        }
+        (Body::Startup(..), IDCANCEL) => "放弃这次对启动条件和定时的修改，返回任务配置窗口。",
         (_, IDCANCEL) => "关闭此窗口，放弃本次未保存的修改。",
         _ => return None,
     };
@@ -186,6 +206,14 @@ mod tests {
                     READY_JSON_ARRAY,
                     START_DELAY,
                     WAIT_TIMEOUT,
+                    SCHEDULE_MODE,
+                    SCHEDULE_TIME,
+                    MONDAY,
+                    SUNDAY,
+                    STOP_MODE,
+                    STOP_TIME,
+                    STOP_MONDAY,
+                    STOP_SUNDAY,
                     CLEAR_CONDITIONS,
                 ],
             ),

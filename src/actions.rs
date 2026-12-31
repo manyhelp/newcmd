@@ -20,7 +20,7 @@ impl App {
         let pane = self.tab().panes.get(i)?.id.clone();
         self.panes.get_mut(&pane)
     }
-    pub(super) unsafe fn save(&mut self, cfg: Config) {
+    pub(super) unsafe fn save(&mut self, cfg: Config) -> bool {
         // Only one writer may use the atomic replacement file. An explicit
         // edit includes the current selection and supersedes any older write.
         // Never wait for disk IO while holding a workspace or process lock.
@@ -31,7 +31,7 @@ impl App {
             Ok(removed) => removed,
             Err(e) => {
                 self.alert(&e);
-                return;
+                return false;
             }
         };
         KillTimer(self.window, SAVE_ACTIVE);
@@ -52,6 +52,7 @@ impl App {
         }
         let resize = self.cfg.font_size != cfg.font_size || self.cfg.gpu_logs != cfg.gpu_logs;
         self.cfg = cfg;
+        self.check_calendar(true);
         if resize {
             for s in self.panes.values_mut() {
                 if let Some(w) = &mut s.widgets {
@@ -65,6 +66,7 @@ impl App {
             self.hot = 0;
         }
         self.relayout();
+        true
     }
     pub(super) fn shift_tabs(&mut self, d: i32) {
         let first = (self.tab_start as i32 + d).clamp(
@@ -117,26 +119,24 @@ impl App {
             self.alert(&format!("当前标签未保存 · {error}"));
         }
     }
-    unsafe fn choose_tab(&mut self) {
-        let Some(anchor) = self
+    pub(super) unsafe fn tab_menu(&mut self) -> Option<(HMENU, POINT)> {
+        self.flush_selection();
+        let anchor = self
             .hits
             .iter()
             .find(|h| h.cmd == TAB_LIST)
-            .map(|h| h.pos.rect(self.dpi))
-        else {
-            return;
-        };
+            .map(|h| h.pos.rect(self.dpi))?;
         let mut point = POINT {
             x: anchor.right,
             y: anchor.bottom,
         };
         if ClientToScreen(self.window, &mut point) == 0 {
-            return;
+            return None;
         }
         let menu = CreatePopupMenu();
         if menu.is_null() {
             self.note("无法打开标签列表");
-            return;
+            return None;
         }
         for (i, tab) in self.cfg.tabs.iter().enumerate() {
             let title = tab
@@ -152,27 +152,57 @@ impl App {
             if AppendMenuW(menu, MF_STRING | flags, i + 1, label.as_ptr()) == 0 {
                 DestroyMenu(menu);
                 self.note("无法创建标签列表");
-                return;
+                return None;
             }
         }
-        let result = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_WORKAREA,
-            point.x,
-            point.y,
-            0,
-            self.window,
-            null(),
-        );
-        DestroyMenu(menu);
+        Some((menu, point))
+    }
+
+    pub(super) unsafe fn finish_tab_menu(&mut self, result: i32) {
         self.hot = 0;
         self.press = 0;
         if result > 0 {
             self.activate_tab(result as usize - 1);
         }
-        // Nested menu loops can consume paint messages while App is borrowed.
         self.repaint();
     }
+    pub(super) unsafe fn check_calendar(&mut self, reload: bool) {
+        use crate::schedule::LocalMinute;
+        if !reload && !self.calendar.armed() {
+            return;
+        }
+        let now = LocalMinute::now();
+        if reload {
+            self.calendar.configure(&self.cfg, now);
+        }
+        let (due, wait) = self.calendar.tick(&self.cfg, now);
+        if let Some(ms) = wait {
+            if SetTimer(self.window, CALENDAR, ms, None) == 0 {
+                self.note("无法启用定时计划，请重新保存配置");
+            }
+        } else {
+            KillTimer(self.window, CALENDAR);
+        }
+        if due.starts.is_empty() && due.stops.is_empty() {
+            return;
+        }
+        // Reconcile an exit that occurred just before the minute boundary.
+        // Never request a restart or enqueue a second copy of a pending job.
+        self.poll();
+        // Stop before starting other panes at this minute. A stop is an
+        // edge, never a toggle: an idle pane must stay idle.
+        for id in due.stops {
+            self.stop(&id);
+        }
+        for id in due.starts {
+            if !self.busy(&id) {
+                self.start_by_id(&id, false);
+            }
+        }
+        self.poll();
+        self.repaint();
+    }
+
     pub(super) unsafe fn start_automatic(&mut self) {
         let targets: Vec<_> = self.cfg.automatic().cloned().collect();
         if targets.is_empty() {
@@ -189,12 +219,16 @@ impl App {
         if p.script.is_empty() {
             return;
         }
-        let reserved = self
-            .backend
-            .reserve(&p.id, restart, &self.live_edits, |id| {
-                self.panes.get(id).is_some_and(|s| s.pending)
-            });
-        let s = self.panes.entry(p.id.clone()).or_default();
+        self.start_by_id(&p.id, restart);
+    }
+
+    unsafe fn start_by_id(&mut self, id: &str, restart: bool) {
+        let reserved = self.backend.reserve(id, restart, &self.live_edits, |id| {
+            self.panes
+                .get(id)
+                .is_some_and(|s| s.pending && s.restarting)
+        });
+        let s = self.panes.entry(id.to_owned()).or_default();
         let pane = match reserved {
             Ok(pane) => pane,
             Err(err) => {
@@ -207,7 +241,13 @@ impl App {
                 return;
             }
         };
+        // A timer may reserve A while its editor is still open. A later
+        // save of B must keep A as the actual command until that job exits.
+        if !restart {
+            self.live_edits.remove(id);
+        }
         s.pending = true;
+        s.restarting = restart;
         s.blank = false;
         s.query.clear();
         s.state = "starting";
@@ -238,6 +278,11 @@ impl App {
 
     pub(super) unsafe fn advance_startup(&mut self) {
         use crate::sequence::Event;
+        // Posted readiness events can overtake WM_TIMER. Honor a stop due
+        // this minute before releasing any waiting command to a worker.
+        if !self.startup.is_empty() && self.calendar.new_minute() {
+            self.check_calendar(false);
+        }
         let now = Instant::now();
         let mut events = self
             .startup
@@ -319,22 +364,18 @@ impl App {
             s.message(&format!("启动失败 · {error}"), "err");
         }
     }
-    unsafe fn stop(&mut self, p: &Pane) {
-        if let Some(s) = self.panes.get_mut(&p.id)
+    unsafe fn stop(&mut self, id: &str) {
+        if let Some(s) = self.panes.get_mut(id)
             && s.active()
         {
-            if self.startup.cancel(&p.id) {
-                self.backend
-                    .workspace
-                    .lock()
-                    .unwrap()
-                    .launching
-                    .remove(&p.id);
+            if self.startup.cancel(id) {
+                self.backend.workspace.lock().unwrap().launching.remove(id);
                 if self.startup.is_empty() {
                     KillTimer(self.window, STARTUP);
                 }
                 s.pending = false;
-                if !self.backend.host.active(&p.id) {
+                if !self.backend.host.active(id) {
+                    self.live_edits.remove(id);
                     s.state = "stopped";
                     s.message("已取消等待启动", "system");
                     return;
@@ -344,36 +385,10 @@ impl App {
             if let Some(w) = s.widgets.as_mut() {
                 w.input_enabled(false);
             }
-            if let Err(e) = self.backend.stop(&p.id) {
+            if let Err(e) = self.backend.stop(id) {
                 self.note(&e);
             }
         }
-    }
-    unsafe fn edit_tab(&mut self, add: bool) {
-        let mut cfg = self.cfg.clone();
-        let index = self.index();
-        match dialogs::edit_tab(self.window, if add { None } else { Some(&cfg.tabs[index]) }) {
-            Some(TabEdit::Save(name, layout)) => {
-                if add {
-                    let tab = Tab::empty(new_id(), name, layout);
-                    cfg.active = tab.id.clone();
-                    cfg.tabs.push(tab);
-                } else {
-                    cfg.tabs[index].name = name;
-                    cfg.tabs[index].layout = layout;
-                }
-            }
-            Some(TabEdit::Delete) => {
-                if cfg.tabs.len() == 1 {
-                    self.note("请至少保留一个标签");
-                    return;
-                }
-                cfg.tabs.remove(index);
-                cfg.active = cfg.tabs[index.min(cfg.tabs.len() - 1)].id.clone();
-            }
-            None => return,
-        }
-        self.save(cfg);
     }
     unsafe fn send(&mut self, p: &Pane) {
         let Some(w) = self.panes.get(&p.id).and_then(|s| s.widgets.as_ref()) else {
@@ -391,18 +406,7 @@ impl App {
         }
     }
     pub(super) unsafe fn command(&mut self, id: i32) {
-        // Nested modal message loops keep App borrowed. Commit a pending
-        // selection before entering one, including for a cancelled edit.
-        if matches!(id, 1000..=1002 | TAB_LIST | 2006 | 2106 | 2206 | 2306) {
-            self.flush_selection();
-        }
         match id {
-            1000 | 1001 => self.edit_tab(id == 1000),
-            1002 => {
-                if let Some(cfg) = dialogs::display_options(self.window, &self.cfg) {
-                    self.save(cfg);
-                }
-            }
             1003 | 1004 => {
                 for pane in self.visible() {
                     if id == 1003 {
@@ -410,7 +414,7 @@ impl App {
                             self.start(&pane, false)
                         }
                     } else {
-                        self.stop(&pane)
+                        self.stop(&pane.id)
                     }
                 }
             }
@@ -437,7 +441,6 @@ impl App {
             }
             1007 => self.shift_tabs(-1),
             1008 => self.shift_tabs(1),
-            TAB_LIST => self.choose_tab(),
             TAB_CMD..=i32::MAX => self.activate_tab((id - TAB_CMD) as usize),
             1100..=1999 => self.activate_tab((id - 1100) as usize),
             2000..=2399 => {
@@ -448,7 +451,7 @@ impl App {
                 let p = self.tab().panes[i].clone();
                 match id % 100 {
                     3 => self.send(&p),
-                    12 => self.stop(&p),
+                    12 => self.stop(&p.id),
                     13 => {
                         if !self.busy(&p.id) {
                             self.start(&p, false)
@@ -456,7 +459,7 @@ impl App {
                     }
                     4 => {
                         if self.busy(&p.id) {
-                            self.stop(&p)
+                            self.stop(&p.id)
                         } else {
                             self.start(&p, false)
                         }
@@ -464,25 +467,6 @@ impl App {
                     5 => {
                         if self.panes.get(&p.id).is_some_and(|s| s.state == "running") {
                             self.start(&p, true)
-                        }
-                    }
-                    6 => {
-                        if self
-                            .panes
-                            .get(&p.id)
-                            .is_some_and(|s| s.pending || s.state == "stopping")
-                        {
-                            self.note("正在启动或停止，请稍后再配置")
-                        } else if let Some(new) =
-                            dialogs::edit_pane(self.window, &p, &self.cfg, self.busy(&p.id))
-                            && new != p
-                        {
-                            let mut cfg = self.cfg.clone();
-                            cfg.tabs[self.index()].panes[i] = new;
-                            self.save(cfg);
-                            if self.live_edits.contains_key(&p.id) {
-                                self.note("新配置已保存，下次启动生效。当前任务继续运行。");
-                            }
                         }
                     }
                     7 => {
@@ -573,4 +557,107 @@ impl App {
         PostMessageW(self.window, CMD, command as usize, 0);
         true
     }
+}
+
+// Never hold a mutable App borrow while the user edits settings. The nested
+// Win32 loop must still deliver scheduled launches, including to other tabs.
+// Only the accepted draft can change the live workspace.
+pub(super) unsafe fn edit(window: HWND, cmd: i32) {
+    let draft = UI.with(|cell| {
+        let mut ui = cell.try_borrow_mut().ok()?;
+        let app = ui.as_mut()?;
+        app.cancel_drag();
+        if app.hidden {
+            return None;
+        }
+        app.flush_selection();
+        let mut running = false;
+        if cmd >= 2000 {
+            let i = ((cmd - 2000) / 100) as usize;
+            if i >= app.tab().layout {
+                return None;
+            }
+            let id = &app.tab().panes[i].id;
+            if app
+                .panes
+                .get(id)
+                .is_some_and(|s| s.pending || s.state == "stopping")
+            {
+                app.note("正在启动或停止，请稍后再配置");
+                return None;
+            }
+            running = app.busy(id);
+        }
+        Some((app.cfg.clone(), app.index(), running))
+    });
+    let Some((mut cfg, index, running)) = draft else {
+        return;
+    };
+    let mut edited = None;
+    let mut warning = None;
+    let save = match cmd {
+        1000 | 1001 => {
+            let add = cmd == 1000;
+            match dialogs::edit_tab(window, (!add).then_some(&cfg.tabs[index])) {
+                Some(TabEdit::Save(name, layout)) => {
+                    if add {
+                        let tab = Tab::empty(new_id(), name, layout);
+                        cfg.active = tab.id.clone();
+                        cfg.tabs.push(tab);
+                    } else {
+                        cfg.tabs[index].name = name;
+                        cfg.tabs[index].layout = layout;
+                    }
+                    true
+                }
+                Some(TabEdit::Delete) if cfg.tabs.len() == 1 => {
+                    warning = Some("请至少保留一个标签");
+                    false
+                }
+                Some(TabEdit::Delete) => {
+                    cfg.tabs.remove(index);
+                    cfg.active = cfg.tabs[index.min(cfg.tabs.len() - 1)].id.clone();
+                    true
+                }
+                None => false,
+            }
+        }
+        1002 => {
+            if let Some(new) = dialogs::display_options(window, &cfg) {
+                cfg = new;
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            let i = ((cmd - 2000) / 100) as usize;
+            let pane = &cfg.tabs[index].panes[i];
+            if let Some(new) = dialogs::edit_pane(window, pane, &cfg, running)
+                && new != *pane
+            {
+                edited = Some(new.id.clone());
+                cfg.tabs[index].panes[i] = new;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    UI.with(|cell| {
+        let mut ui = cell.borrow_mut();
+        let Some(app) = ui.as_mut() else { return };
+        if let Some(message) = warning {
+            app.note(message);
+        } else if save
+            && app.save(cfg)
+            && edited
+                .as_ref()
+                .is_some_and(|id| app.live_edits.contains_key(id))
+        {
+            app.note("已保存。新命令下次启动时使用，定时停止对当前任务生效。");
+        }
+        app.poll();
+        app.repaint();
+    });
 }

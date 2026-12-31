@@ -29,7 +29,11 @@ fn destination(source: usize, boundary: usize, count: usize) -> Option<usize> {
 // Use a separate hit ID so zoom, edit and toolbar clicks never start drags.
 pub(super) const TITLE: i32 = 14;
 pub(super) fn title_slot(cmd: i32) -> Option<usize> {
-    ((2000..2400).contains(&cmd) && cmd % 100 == TITLE).then(|| ((cmd - 2000) / 100) as usize)
+    if (2000..2400).contains(&cmd) && cmd % 100 == TITLE {
+        Some(((cmd - 2000) / 100) as usize)
+    } else {
+        None
+    }
 }
 
 fn swap_slots(tab: &mut Tab, source: usize, target: usize) -> bool {

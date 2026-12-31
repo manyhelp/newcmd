@@ -1,0 +1,30 @@
+{
+  "active": "checks",
+  "font_size": 14,
+  "history_kib": 64,
+  "tabs": [
+    {
+      "id": "checks",
+      "name": "定时验证",
+      "layout": 2,
+      "panes": [
+        {
+          "id": "daily", "name": "每日查找 cmd", "kind": "exe",
+          "script": "C:\\Windows\\System32\\where.exe",
+          "args": ["cmd.exe"], "auto_start": false,
+          "schedule": {"time": "08:00"},
+          "stop_schedule": {"time": "18:00"}
+        },
+        {
+          "id": "weekly", "name": "周一三五查找 findstr", "kind": "exe",
+          "script": "C:\\Windows\\System32\\where.exe",
+          "args": ["findstr.exe"], "auto_start": false,
+          "schedule": {"time": "09:30", "weekdays": [1, 3, 5]},
+          "stop_schedule": {"time": "15:00", "weekdays": [1, 3, 5]}
+        },
+        {"id": "checks-3"},
+        {"id": "checks-4"}
+      ]
+    }
+  ]
+}

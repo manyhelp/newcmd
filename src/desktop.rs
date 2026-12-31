@@ -55,6 +55,7 @@ pub(crate) fn reclaim_after_burst(child: HWND) {
 }
 const STARTUP: usize = 5;
 const PARK: usize = 7;
+const CALENDAR: usize = 9;
 const KEEP_HIDDEN: Duration = Duration::from_secs(3);
 const DONE: u32 = WM_APP + 12;
 const CMD: u32 = WM_APP + 13;
@@ -67,6 +68,7 @@ const RAISE: u32 = WM_APP + 16;
 const QUIT: u32 = WM_APP + 18;
 const READD: u32 = WM_APP + 19;
 const STARTUP_EVENT: u32 = WM_APP + 20;
+const SHOW_WARNING: u32 = WM_APP + 21;
 const NATIVE: &str = "NewCmd.Native.v2";
 
 struct Widgets {
@@ -196,6 +198,7 @@ impl Widgets {
 struct Session {
     state: &'static str,
     pending: bool,
+    restarting: bool,
     cursor: u64,
     // Discard the UI transcript on hide. Resume from the last explicit clear,
     // even if it predates the bounded backend ring.
@@ -288,6 +291,7 @@ struct App {
     cfg: Config,
     panes: HashMap<String, Session>,
     startup: crate::sequence::Queue,
+    calendar: crate::schedule::Calendar,
     // Save only the original commands of tasks changed during this run.
     live_edits: HashMap<String, Pane>,
     zoom: Option<usize>,
@@ -426,12 +430,22 @@ impl App {
         self.repaint();
     }
     unsafe fn alert(&self, s: &str) {
-        MessageBoxW(
-            self.window,
-            wide(s).as_ptr(),
-            wide("NewCmd").as_ptr(),
-            MB_ICONWARNING,
-        );
+        // A save error can also leave a dialog open across a deadline.
+        PENDING_WARNING.set(Some(s.to_owned()));
+        PostMessageW(self.window, SHOW_WARNING, 0, 0);
+    }
+
+    unsafe fn finish_exit(&mut self, confirmed: bool) {
+        if confirmed {
+            self.tray.remove();
+            self.backend.host.listen(0);
+            self.backend.shutdown();
+            self.panes.clear();
+            DestroyWindow(self.window);
+        } else {
+            self.poll();
+            self.repaint();
+        }
     }
     unsafe fn poll(&mut self) {
         self.poll_changes(true);
@@ -443,7 +457,9 @@ impl App {
         while let Ok((id, res)) = self.rx.try_recv() {
             if let Some(s) = self.panes.get_mut(&id) {
                 s.pending = false;
-                if res.is_ok() || !self.backend.host.active(&id) {
+                // Only a restart supersedes an existing live command. A new
+                // scheduled launch can itself have been edited while waiting.
+                if (res.is_ok() && s.restarting) || !self.backend.host.active(&id) {
                     self.live_edits.remove(&id);
                 }
                 if let Err(err) = res {
@@ -827,7 +843,62 @@ fn now_ms() -> u64 {
 }
 thread_local! {
     static UI: RefCell<Option<App>> = const { RefCell::new(None) };
+    static PENDING_WARNING: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    static CALENDAR_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STARTUP_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// A native menu or prompt runs its own message pump. Keep only owned
+// menu data across that pump, never a RefMut<App>. This lets the main
+// window handle timers, worker completions and output while it is open.
+enum Modal {
+    Tabs(HMENU, POINT),
+    Tray(Option<(i32, i32)>),
+    Exit,
+}
+
+unsafe fn run_modal(h: HWND, modal: Modal) {
+    match modal {
+        Modal::Tabs(menu, point) => {
+            let selected = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_WORKAREA,
+                point.x,
+                point.y,
+                0,
+                h,
+                null(),
+            );
+            DestroyMenu(menu);
+            UI.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut().filter(|_| IsWindow(h) != 0) {
+                    app.finish_tab_menu(selected);
+                }
+            });
+        }
+        Modal::Tray(anchor) => match tray::Tray::menu(h, anchor) {
+            Some(tray::Action::Quit) => {
+                PostMessageW(h, QUIT, 0, 0);
+            }
+            Some(tray::Action::Restore) => {
+                PostMessageW(h, RAISE, 0, 0);
+            }
+            _ => {}
+        },
+        Modal::Exit => {
+            let confirmed = MessageBoxW(
+                h,
+                wide("将停止所有标签中由 NewCmd 启动的任务及其子进程。\n确定退出？").as_ptr(),
+                wide("退出 NewCmd").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
+            ) == IDYES;
+            UI.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut().filter(|_| IsWindow(h) != 0) {
+                    app.finish_exit(confirmed);
+                }
+            });
+        }
+    }
 }
 
 // Win32 can reenter via child notifications or modal dialogs. Never borrow App
@@ -855,6 +926,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return 0;
             }
             return DefWindowProcW(h, m, w, l);
+        }
+        SHOW_WARNING => {
+            if let Some(text) = PENDING_WARNING.take() {
+                MessageBoxW(
+                    h,
+                    wide(&text).as_ptr(),
+                    wide("NewCmd").as_ptr(),
+                    MB_ICONWARNING,
+                );
+            }
+            return 0;
         }
         WM_ERASEBKGND => return 1,
         WM_GETMINMAXINFO => {
@@ -931,6 +1013,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         | WM_PAINT
         | WM_CLOSE
         | WM_TIMER
+        | WM_TIMECHANGE
+        | WM_POWERBROADCAST
         | CMD
         | FILTER
         | DONE
@@ -943,6 +1027,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         | QUIT => {}
         _ => return DefWindowProcW(h, m, w, l),
     }
+    // The dialog manager runs a nested message pump. Keep the owner disabled
+    // for user commands, but let it process clock, job and readiness events.
+    if matches!(m, CMD | RAISE | WM_CLOSE | QUIT | tray::EVENT)
+        && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h) == 0
+    {
+        return 0;
+    }
+    if m == CMD && matches!(w, 1000..=1002 | 2006 | 2106 | 2206 | 2306) {
+        actions::edit(h, w as i32);
+        return 0;
+    }
+    if m == WM_POWERBROADCAST
+        && !matches!(
+            w as u32,
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+        )
+    {
+        return DefWindowProcW(h, m, w, l);
+    }
+    let mut modal = None;
     let handled = UI.with(|cell| {
         let Ok(mut ui) = cell.try_borrow_mut() else {
             match m {
@@ -951,6 +1055,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 host::OUTPUT | DONE | REFRESH => {
                     SetTimer(h, FLUSH, 80, None);
+                }
+                WM_TIMECHANGE | WM_POWERBROADCAST | WM_TIMER if m != WM_TIMER || w == CALENDAR => {
+                    KillTimer(h, CALENDAR);
+                    CALENDAR_DEFERRED.set(true);
                 }
                 STARTUP_EVENT | WM_TIMER if m == STARTUP_EVENT || w == STARTUP => {
                     // Coalesce any number of signals during a modal dialog.
@@ -983,6 +1091,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
             }
             tray::EVENT if app.hidden => match app.tray.event(w, l) {
+                Some(tray::Action::Menu(anchor)) => modal = Some(Modal::Tray(anchor)),
                 Some(tray::Action::Restore) => app.restore_window(),
                 Some(tray::Action::Quit) => {
                     PostMessageW(h, QUIT, 0, 0);
@@ -1003,10 +1112,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             REFRESH => app.relayout(),
             DONE => app.poll(),
             STARTUP_EVENT => app.advance_startup(),
+            WM_TIMECHANGE | WM_POWERBROADCAST => app.check_calendar(false),
             host::OUTPUT => app.schedule(),
             WM_TIMER => match w {
                 FLUSH => app.poll_changes(false),
                 STARTUP => app.advance_startup(),
+                CALENDAR => app.check_calendar(false),
                 tab_drag::SCROLL_TIMER => app.drag_scroll(),
                 PARK => app.park_inactive(),
                 actions::SAVE_ACTIVE => app.save_selection(),
@@ -1065,23 +1176,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 // UI refresh. Check the final state before asking to stop jobs.
                 app.poll();
                 app.flush_selection();
-                if !app.panes.values().any(Session::active)
-                    || MessageBoxW(
-                        h,
-                        wide("将停止所有标签中由 NewCmd 启动的任务及其子进程。\n确定退出？")
-                            .as_ptr(),
-                        wide("退出 NewCmd").as_ptr(),
-                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
-                    ) == IDYES
-                {
-                    app.tray.remove();
-                    app.backend.host.listen(0);
-                    app.backend.shutdown();
-                    app.panes.clear();
-                    DestroyWindow(h);
+                if app.panes.values().any(Session::active) {
+                    modal = Some(Modal::Exit);
                 } else {
-                    app.poll();
-                    app.repaint();
+                    app.finish_exit(true);
+                }
+            }
+            CMD if w == TAB_LIST as usize && !app.hidden => {
+                app.cancel_drag();
+                if let Some((menu, point)) = app.tab_menu() {
+                    modal = Some(Modal::Tabs(menu, point));
                 }
             }
             CMD => {
@@ -1185,13 +1289,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             _ => {}
         }
+        if CALENDAR_DEFERRED.replace(false) && IsWindow(h) != 0 {
+            app.check_calendar(false);
+        }
         if STARTUP_DEFERRED.replace(false) && !app.startup.is_empty() && IsWindow(h) != 0 {
             app.advance_startup();
         }
         true
     });
+    if let Some(dialog) = modal {
+        run_modal(h, dialog);
+    }
     if handled {
-        0
+        (m == WM_POWERBROADCAST) as isize
     } else {
         DefWindowProcW(h, m, w, l)
     }
@@ -1273,6 +1383,7 @@ pub fn run() -> Result<(), String> {
             cfg,
             backend,
             panes: HashMap::new(),
+            calendar: Default::default(),
             startup: crate::sequence::Queue::with_waker(move || {
                 PostMessageW(handle as HWND, STARTUP_EVENT, 0, 0);
             }),
@@ -1302,6 +1413,11 @@ pub fn run() -> Result<(), String> {
             rx,
         };
         UI.with(|cell| *cell.borrow_mut() = Some(app));
+        UI.with(|cell| {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                app.check_calendar(true);
+            }
+        });
         instance.ready(h);
         if background {
             SendMessageW(h, CMD, 1009, 0);

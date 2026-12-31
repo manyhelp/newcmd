@@ -14,6 +14,7 @@ mod launch;
 mod logview;
 mod python;
 mod readiness;
+mod schedule;
 mod selection;
 mod sequence;
 mod stream;
@@ -142,18 +143,21 @@ impl Controller {
         }
         let command = launch::prepare(pane)?;
         guard::check(pane)?;
-        {
+        // Stop and shutdown take the same workspace lock. Publish the
+        // stoppable run before releasing it, but never spawn under the lock.
+        let run = {
             let ws = self.workspace.lock().unwrap();
             if ws.closing || ws.launching[&pane.id] {
                 return Ok(());
             }
-        }
-        // Environment activation may take seconds. Never use a ready signal
-        // from a previous process if the upstream task stopped or restarted.
-        if upstream.is_some() && self.host.running_pid(&pane.depends_on) != upstream {
-            return Err("上游任务已经停止或更换进程，请确认后重新启动".into());
-        }
-        self.host.start(pane.id.clone(), command)
+            // Environment activation may take seconds. Never use a ready signal
+            // from a previous process if the upstream task stopped or restarted.
+            if upstream.is_some() && self.host.running_pid(&pane.depends_on) != upstream {
+                return Err("上游任务已经停止或更换进程，请确认后重新启动".into());
+            }
+            self.host.register(pane.id.clone())?
+        };
+        run.start(command)
     }
 
     fn stop(&self, id: &str) -> Result<(), String> {

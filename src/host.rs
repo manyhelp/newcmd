@@ -440,6 +440,29 @@ pub struct Host {
     changed: Arc<Notify>,
 }
 
+/// A registered run can be stopped even before process creation. No lock
+/// is held while the worker creates pipes or spawns the suspended child.
+pub(crate) struct RegisteredRun(SharedRun);
+
+impl RegisteredRun {
+    pub fn start(self, command: impl Into<Launch>) -> Result<(), String> {
+        let run = self.0;
+        launch(command.into(), run.clone()).map_err(|err| {
+            let mut run = run.lock().unwrap();
+            let message = format!("启动失败：{err}");
+            run.state = if run.state == "stopping" {
+                "stopped"
+            } else {
+                "failed"
+            };
+            run.pid = None;
+            run.record("system", &format!("{message}\n"));
+            run.changed.notify_one();
+            message
+        })
+    }
+}
+
 impl Host {
     pub fn set_history_limit(&self, bytes: usize) {
         let mut registry = self.registry.lock().unwrap();
@@ -452,7 +475,12 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
     pub fn start(&self, id: String, command: impl Into<Launch>) -> Result<(), String> {
+        self.register(id)?.start(command)
+    }
+
+    pub fn register(&self, id: String) -> Result<RegisteredRun, String> {
         // Reserve the ID, then release the registry before any process or pipe operations.
         let run = {
             let mut registry = self.registry.lock().unwrap();
@@ -473,19 +501,7 @@ impl Host {
             registry.runs.insert(id, run.clone());
             run
         };
-        launch(command.into(), run.clone()).map_err(|err| {
-            let mut run = run.lock().unwrap();
-            let message = format!("启动失败：{err}");
-            run.state = if run.state == "stopping" {
-                "stopped"
-            } else {
-                "failed"
-            };
-            run.pid = None;
-            run.record("system", &format!("{message}\n"));
-            run.changed.notify_one();
-            message
-        })
+        Ok(RegisteredRun(run))
     }
 
     fn lookup(&self, id: &str) -> Option<SharedRun> {
@@ -1212,7 +1228,7 @@ mod tests {
             let (reset, history) = log.delta(cursor);
             assert!(!reset);
             assert_eq!(history.len(), HISTORY_BLOCKS);
-            for pair in history.chunks_exact(2) {
+            for pair in history.as_chunks::<2>().0 {
                 assert_eq!((pair[0].stream, pair[0].text.as_str()), ("out", "."));
                 assert_eq!((pair[1].stream, pair[1].text.as_str()), ("err", "中"));
             }
@@ -1429,6 +1445,23 @@ mod tests {
         assert_eq!(ok.chunks[0].text.trim(), "ok");
         host.remove("a");
         assert!(host.snapshots(&HashMap::new(), None, &[]).is_empty());
+    }
+
+    #[test]
+    fn stop_between_registration_and_launch_never_runs_user_code() {
+        let host = Host::default();
+        let run = host.register("cancel".into()).unwrap();
+        assert!(host.active("cancel"));
+        host.stop("cancel").unwrap();
+        let err = run
+            .start(python("print('unexpected execution')"))
+            .unwrap_err();
+        assert!(err.contains("启动已取消"), "{err}");
+        assert!(!host.active("cancel"));
+        assert_eq!(
+            host.lookup("cancel").unwrap().lock().unwrap().state,
+            "stopped"
+        );
     }
 
     #[test]

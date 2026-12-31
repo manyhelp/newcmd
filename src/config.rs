@@ -1,3 +1,4 @@
+pub use crate::schedule::Schedule;
 use serde::{Deserialize, Serialize};
 use std::os::windows::ffi::OsStrExt;
 use std::{
@@ -51,6 +52,10 @@ pub struct Pane {
     pub name: String,
     // Opt in per task. Existing workspaces and new panes default to manual.
     pub auto_start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_schedule: Option<Schedule>,
     pub depends_on: String,
     pub ready_url: String,
     pub ready_json_array: bool,
@@ -85,6 +90,8 @@ impl Default for Pane {
             id: String::new(),
             name: String::new(),
             auto_start: false,
+            schedule: None,
+            stop_schedule: None,
             depends_on: String::new(),
             ready_url: String::new(),
             ready_json_array: false,
@@ -120,6 +127,8 @@ impl Pane {
         }
         let mut adjusted = self.clone();
         adjusted.auto_start = other.auto_start;
+        adjusted.schedule.clone_from(&other.schedule);
+        adjusted.stop_schedule.clone_from(&other.stop_schedule);
         adjusted.depends_on.clone_from(&other.depends_on);
         adjusted.ready_url.clone_from(&other.ready_url);
         adjusted.ready_json_array = other.ready_json_array;
@@ -129,6 +138,7 @@ impl Pane {
     }
 
     pub fn validate_options(&self) -> Result<(), String> {
+        self.validate_schedules()?;
         if self.start_delay_secs > 86_400 || !(1..=86_400).contains(&self.wait_timeout_secs) {
             return Err("延迟范围为 0～86400 秒，等待超时范围为 1～86400 秒".into());
         }

@@ -393,6 +393,8 @@ impl App {
         let state = s.map_or("", |v| v.state);
         let active = self.busy(&p.id);
         let original = self.live_edits.get(&p.id).filter(|_| active);
+        let schedule = p.schedule.as_ref();
+        let stop_schedule = p.stop_schedule.as_ref();
         let p = original.unwrap_or(p);
         let (label, color) = match state {
             "running" => ("运行中", ACCENT),
@@ -462,7 +464,13 @@ impl App {
             area(x + 2, y + 1, b.w - 133, hh - 1),
             id + tab_drag::TITLE,
             &format!(
-                "{}   ·   {}   ·   {}",
+                "{}{}{}   ·   {}   ·   {}",
+                schedule
+                    .map(|s| format!("定时启动 {}   ·   ", s.description()))
+                    .unwrap_or_default(),
+                stop_schedule
+                    .map(|s| format!("定时停止 {}   ·   ", s.description()))
+                    .unwrap_or_default(),
                 if self.can_swap() {
                     "拖动标题交换窗格位置，双击放大"
                 } else if self.zoom.is_some() {
@@ -475,7 +483,11 @@ impl App {
             ),
             true,
         );
-        c.label(area(x + 7, y, 18, hh), ">_", MONO, SOFT, true);
+        if schedule.is_some() || stop_schedule.is_some() {
+            c.label(area(x + 7, y, 18, hh), "\u{e823}", ICON, ACCENT, true);
+        } else {
+            c.label(area(x + 7, y, 18, hh), ">_", MONO, SOFT, true);
+        }
         let title_w = (c.text_width(&p.name, BOLD) + 3).min(if narrow {
             b.w - 233
         } else {
@@ -520,9 +532,9 @@ impl App {
             edit,
             id + 6,
             if active {
-                "编辑启动配置    保存后下次启动生效，当前任务继续运行"
+                "定时停止对当前任务生效，修改后的命令下次启动时使用"
             } else {
-                "配置任务类型、启动路径和参数"
+                "配置任务、启动条件和定时启停"
             },
             false,
         );
