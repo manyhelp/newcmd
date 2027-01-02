@@ -4,6 +4,7 @@ use dialogs::TabEdit;
 
 pub(super) const SAVE_ACTIVE: usize = 8;
 const SAVE_DELAY_MS: u32 = 200;
+const SAVE_RETRY_MS: u32 = 500;
 
 fn new_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -111,7 +112,14 @@ impl App {
     }
     pub(super) unsafe fn save_selection(&mut self) {
         match self.selection.tick(&self.cfg, &self.backend.file) {
-            Ok(true) => return,
+            // The writer may still be finishing or was just spawned. One later
+            // tick joins it, so a failed save surfaces now instead of at the
+            // next switch, and the timer retires once nothing is left dirty.
+            Ok(true) => {
+                if SetTimer(self.window, SAVE_ACTIVE, SAVE_RETRY_MS, None) != 0 {
+                    return;
+                }
+            }
             Ok(false) => {}
             Err(error) => self.note(&format!("当前标签未保存 · {error}")),
         }

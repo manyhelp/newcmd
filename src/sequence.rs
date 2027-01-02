@@ -149,7 +149,9 @@ impl Queue {
         let Some(i) = self.jobs.iter().position(|job| job.pane.id == id) else {
             return false;
         };
-        self.jobs.swap_remove(i);
+        // Keep the configured order for jobs completing in one later tick.
+        // The queue is small, so a shifting remove costs nothing measurable.
+        self.jobs.remove(i);
         // Drop receivers even if a worker is still finishing. A later request
         // must never consume data from a cancelled launch.
         self.checks
@@ -416,6 +418,32 @@ mod tests {
         assert!(q.checks.is_empty());
         assert_eq!(q.next_wake(earlier, |_| true), None);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelling_one_waiter_keeps_the_configured_launch_order() {
+        let mut q = Queue::default();
+        for id in ["first", "second", "third"] {
+            q.push(
+                Pane {
+                    id: id.into(),
+                    ..Pane::default()
+                },
+                false,
+                String::new(),
+            );
+        }
+        assert!(q.cancel("first"));
+        assert!(!q.cancel("absent"));
+        let events = q.tick(Instant::now(), |_| None);
+        let launched: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Complete(job, Ok(())) => Some(job.pane.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(launched, ["second", "third"]);
     }
 
     #[test]

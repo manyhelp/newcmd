@@ -884,6 +884,7 @@ thread_local! {
     static PENDING_WARNING: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static CALENDAR_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STARTUP_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PARK_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // A native menu or prompt runs its own message pump. Keep only owned
@@ -1103,6 +1104,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     // No retry timer runs while the outer handler owns App.
                     KillTimer(h, STARTUP);
                     STARTUP_DEFERRED.set(true);
+                }
+                WM_TIMER if w == PARK => {
+                    // The fired one-shot is gone. Detaching parked panes must
+                    // not wait for the next layout event behind a modal dialog.
+                    KillTimer(h, PARK);
+                    PARK_DEFERRED.set(true);
                 }
                 _ => {}
             }
@@ -1331,6 +1338,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         if STARTUP_DEFERRED.replace(false) && !app.startup.is_empty() && IsWindow(h) != 0 {
             app.advance_startup();
+        }
+        if PARK_DEFERRED.replace(false) && IsWindow(h) != 0 {
+            app.park_inactive();
         }
         true
     });
