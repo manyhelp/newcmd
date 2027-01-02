@@ -4,7 +4,6 @@ use dialogs::TabEdit;
 
 pub(super) const SAVE_ACTIVE: usize = 8;
 const SAVE_DELAY_MS: u32 = 200;
-const SAVE_RETRY_MS: u32 = 500;
 
 fn new_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -37,6 +36,7 @@ impl App {
         };
         KillTimer(self.window, SAVE_ACTIVE);
         self.selection = TabSelection::default();
+        self.hidden_save_error = None;
         for id in removed {
             self.panes.remove(&id);
         }
@@ -110,23 +110,33 @@ impl App {
             }
         }
     }
-    pub(super) unsafe fn save_selection(&mut self) {
-        match self.selection.tick(&self.cfg, &self.backend.file) {
-            // The writer may still be finishing or was just spawned. One later
-            // tick joins it, so a failed save surfaces now instead of at the
-            // next switch, and the timer retires once nothing is left dirty.
-            Ok(true) => {
-                if SetTimer(self.window, SAVE_ACTIVE, SAVE_RETRY_MS, None) != 0 {
-                    return;
-                }
-            }
-            Ok(false) => {}
-            Err(error) => self.note(&format!("当前标签未保存 · {error}")),
+    pub(super) unsafe fn save_selection(&mut self, event: SaveEvent) {
+        if matches!(event, SaveEvent::Debounced) {
+            KillTimer(self.window, SAVE_ACTIVE);
         }
-        KillTimer(self.window, SAVE_ACTIVE);
+        let window = self.window as isize;
+        let notify = move || {
+            // Never synchronously send to a UI thread that may be flushing.
+            // A full posted-message queue still allows an async notification.
+            if PostMessageW(window as HWND, SELECTION_SAVED, 0, 0) == 0 {
+                SendNotifyMessageW(window as HWND, SELECTION_SAVED, 0, 0);
+            }
+        };
+        if let Err(error) = self
+            .selection
+            .update(event, &self.cfg, &self.backend.file, notify)
+        {
+            let message = format!("当前标签未保存 · {error}");
+            if self.hidden {
+                self.hidden_save_error = Some(message);
+            } else {
+                self.note(&message);
+            }
+        }
     }
     pub(super) unsafe fn flush_selection(&mut self) {
         KillTimer(self.window, SAVE_ACTIVE);
+        self.hidden_save_error = None;
         if let Err(error) = self.selection.flush(&self.cfg, &self.backend.file) {
             self.alert(&format!("当前标签未保存 · {error}"));
         }

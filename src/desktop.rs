@@ -7,6 +7,7 @@ use crate::{
     draw::*,
     host::{self, Chunk, Host},
     logview::LogView,
+    selection::SaveEvent,
     tray,
 };
 use std::{
@@ -69,6 +70,7 @@ const QUIT: u32 = WM_APP + 18;
 const READD: u32 = WM_APP + 19;
 const STARTUP_EVENT: u32 = WM_APP + 20;
 const SHOW_WARNING: u32 = WM_APP + 21;
+const SELECTION_SAVED: u32 = WM_APP + 22;
 const NATIVE: &str = "NewCmd.Native.v2";
 
 struct Widgets {
@@ -304,6 +306,7 @@ impl Session {
 struct App {
     window: HWND,
     selection: actions::TabSelection,
+    hidden_save_error: Option<String>,
     backend: Shared,
     // Recomputed on configuration replacement, set directly on tab clicks.
     active_index: usize,
@@ -397,6 +400,9 @@ impl App {
         KillTimer(self.window, RECLAIM);
         self.hidden = false;
         self.tray.remove();
+        if let Some(message) = self.hidden_save_error.take() {
+            self.note(&message);
+        }
         if self.fonts.is_none() {
             self.fonts = Some(Fonts::new(self.dpi));
         }
@@ -885,6 +891,7 @@ thread_local! {
     static CALENDAR_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STARTUP_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PARK_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAVE_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // A native menu or prompt runs its own message pump. Keep only owned
@@ -1010,7 +1017,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if let Ok(mut ui) = cell.try_borrow_mut()
                     && let Some(app) = ui.as_mut()
                 {
-                    let _ = app.selection.flush(&app.cfg, &app.backend.file);
+                    KillTimer(h, actions::SAVE_ACTIVE);
+                    if app.selection.flush(&app.cfg, &app.backend.file).is_ok() {
+                        app.hidden_save_error = None;
+                    }
                 }
             });
             return 1;
@@ -1057,6 +1067,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         | CMD
         | FILTER
         | DONE
+        | SELECTION_SAVED
         | STARTUP_EVENT
         | REFRESH
         | host::OUTPUT
@@ -1095,6 +1106,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 host::OUTPUT | DONE | REFRESH => {
                     SetTimer(h, FLUSH, 80, None);
                 }
+                SELECTION_SAVED => SAVE_DEFERRED.set(true),
                 WM_TIMECHANGE | WM_POWERBROADCAST | WM_TIMER if m != WM_TIMER || w == CALENDAR => {
                     KillTimer(h, CALENDAR);
                     CALENDAR_DEFERRED.set(true);
@@ -1156,6 +1168,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             REFRESH => app.relayout(),
             DONE => app.poll(),
+            SELECTION_SAVED => app.save_selection(SaveEvent::Completed),
             STARTUP_EVENT => app.advance_startup(),
             WM_TIMECHANGE | WM_POWERBROADCAST => app.check_calendar(false),
             host::OUTPUT => app.schedule(),
@@ -1165,7 +1178,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 CALENDAR => app.check_calendar(false),
                 tab_drag::SCROLL_TIMER => app.drag_scroll(),
                 PARK => app.park_inactive(),
-                actions::SAVE_ACTIVE => app.save_selection(),
+                actions::SAVE_ACTIVE => app.save_selection(SaveEvent::Debounced),
                 RECLAIM => {
                     KillTimer(h, RECLAIM);
                     if app.hidden
@@ -1342,6 +1355,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         if PARK_DEFERRED.replace(false) && IsWindow(h) != 0 {
             app.park_inactive();
         }
+        if SAVE_DEFERRED.replace(false) && IsWindow(h) != 0 {
+            app.save_selection(SaveEvent::Completed);
+        }
         true
     });
     if let Some(dialog) = modal {
@@ -1427,6 +1443,7 @@ pub fn run() -> Result<(), String> {
         let app = App {
             window: h,
             selection: Default::default(),
+            hidden_save_error: None,
             active_index: App::config_index(&cfg),
             cfg,
             backend,
