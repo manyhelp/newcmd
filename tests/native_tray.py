@@ -105,11 +105,10 @@ def test(binary):
         assert not icon(h)
         assert workers()==ids
     def click_tray():
-        # Toolbar now includes four layout buttons. Locate the tray button
-        # relative to the right edge at the two toolbar breakpoints.
+        # The 38-DIP tray button is anchored 204 DIPs from the right edge.
         scale=get_dpi(h)/96
         width=gui.GetClientRect(h)[2]
-        x=width-round(((497 if width/scale>=1100 else 409)-25)*scale)
+        x=width-round((204-19)*scale)
         y=round(22*scale)
         for message,b in [(wc.WM_LBUTTONDOWN,1),(wc.WM_LBUTTONUP,0)]:
             send(a,h,message,b,(y<<16)+x)

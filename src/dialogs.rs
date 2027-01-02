@@ -32,6 +32,7 @@ use windows_sys::{
 
 mod checkbox;
 mod help;
+mod monitor;
 
 const LABEL_FOR: i32 = 5000;
 // STATIC styles live in the legacy Shell namespace in windows-sys.
@@ -77,6 +78,12 @@ const STOP_MODE: i32 = 142;
 const STOP_TIME: i32 = 143;
 const STOP_MONDAY: i32 = 144;
 const STOP_SUNDAY: i32 = STOP_MONDAY + 6;
+const MONITOR: i32 = 151;
+const MONITOR_MODE: i32 = 152;
+const MONITOR_TARGET: i32 = 153;
+const MONITOR_INTERVAL: i32 = 154;
+const MONITOR_TIMEOUT: i32 = 155;
+const PICK_MONITOR: i32 = 156;
 const WEEKDAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const SCHEDULE_MODES: [&str; 3] = ["关闭", "每天", "每周"];
 const TASK_WIDTH: i32 = 628;
@@ -104,6 +111,7 @@ enum Body<'a> {
     Font(&'a Config),
     Task(&'a Pane, &'a Config, bool),
     Startup(&'a Pane, &'a Config),
+    Monitor(&'a Pane),
 }
 
 pub fn edit_tab(parent: HWND, existing: Option<&Tab>) -> Option<TabEdit> {
@@ -193,12 +201,12 @@ fn ports(s: &str) -> Result<Vec<u16>, String> {
         .collect()
 }
 
-fn seconds(s: &str, label: &str, min: u32) -> Result<u32, String> {
+fn seconds(s: &str, label: &str, min: u32, max: u32) -> Result<u32, String> {
     let s = s.trim();
     s.parse::<u32>()
         .ok()
-        .filter(|value| (min..=86400).contains(value) && s.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| format!("{label}请输入 {min} 到 86400 之间的整数秒。"))
+        .filter(|value| (min..=max).contains(value) && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| format!("{label}请输入 {min} 到 {max} 之间的整数秒。"))
 }
 
 // Both rows share one editor implementation but keep independent drafts.
@@ -305,7 +313,7 @@ struct Form<'a> {
     updating: Cell<bool>,
     manual: Cell<bool>,
     mode: Cell<usize>,
-    targets: RefCell<[String; TASK_TYPES.len()]>,
+    targets: RefCell<BTreeMap<usize, String>>,
     external_checks: Cell<[bool; TASK_TYPES.len()]>,
     interpreters: RefCell<Vec<Interpreter>>,
     pending: RefCell<Option<mpsc::Receiver<Vec<Interpreter>>>>,
@@ -565,6 +573,7 @@ impl<'a> Form<'a> {
         let (caption, w, h, remove) = match self.body {
             Body::Font(..) => ("显示、日志与托盘设置", 446, 312, None),
             Body::Startup(..) => ("启动条件", 548, 448, None),
+            Body::Monitor(..) => ("进程监控", 548, 243, None),
             Body::Task(p, _, running) => (
                 if p.script.is_empty() {
                     "添加任务"
@@ -595,6 +604,7 @@ impl<'a> Form<'a> {
         DwmSetWindowAttribute(hwnd, 20, (&1i32 as *const i32).cast(), 4);
         match self.body {
             Body::Startup(p, cfg) => self.startup_fields(p, cfg, w, h),
+            Body::Monitor(p) => self.monitor_fields(p, w),
             Body::Font(cfg) => {
                 let (size, gpu) = (cfg.font_size, cfg.gpu_logs);
                 self.label(OPTIONS, "日志字号", 16, 16, 82);
@@ -709,7 +719,7 @@ impl<'a> Form<'a> {
             IDOK,
             match self.body {
                 Body::Tab(None) => "创建",
-                Body::Startup(..) => "确定",
+                Body::Startup(..) | Body::Monitor(..) => "确定",
                 _ => "保存",
             },
             [w - 96, h - 44, 80, 29],
@@ -723,6 +733,7 @@ impl<'a> Form<'a> {
         let focus = match self.body {
             Body::Font(..) => OPTIONS,
             Body::Startup(..) => DEPENDS_ON,
+            Body::Monitor(..) => MONITOR_MODE,
             _ => NAME,
         };
         SetFocus(self.item(focus));
@@ -881,17 +892,25 @@ impl<'a> Form<'a> {
         );
     }
 
-    unsafe fn edit_startup(&self) {
+    unsafe fn edit_options(&self, id: i32) {
         let Body::Task(original, cfg, _) = self.body else {
             return;
         };
         // This modal edits a draft. Closing either form with Cancel discards its changes.
         let draft = self.output.borrow().as_ref().unwrap_or(original).clone();
-        let dialog = Form::new(self.h(), Body::Startup(&draft, cfg));
+        let body = match id {
+            MONITOR => Body::Monitor(&draft),
+            _ => Body::Startup(&draft, cfg),
+        };
+        let dialog = Form::new(self.h(), body);
         if dialog.open() == IDOK
             && let Some(accepted) = dialog.output.take()
         {
-            self.set(START_CONDITIONS, &startup_caption(&accepted));
+            if id == MONITOR {
+                self.set(MONITOR, monitor::caption(accepted.monitor_mode));
+            } else {
+                self.set(START_CONDITIONS, &startup_caption(&accepted));
+            }
             self.output.replace(Some(accepted));
         }
     }
@@ -991,15 +1010,19 @@ impl<'a> Form<'a> {
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
-            "TCP 端口，逗号分隔，留空不检查",
-            [114, 275, 275, 25],
+            "逗号分隔，留空不检查",
+            [114, 275, 184, 25],
         );
-        self.checkbox(
+        self.checkbox_in(
             CHECK_EXTERNAL,
             "拦截同名 Python 任务",
-            405,
-            275,
+            [311, 275, 171],
             p.check_external,
+        );
+        self.button(
+            MONITOR,
+            monitor::caption(p.monitor_mode),
+            [488, 274, 124, 27],
         );
         self.label(ARGS, "程序参数   ·   每行一个", 16, 306, 286);
         self.label(PY_ARGS, "解释器参数   ·   每行一个", 318, 306, 292);
@@ -1057,6 +1080,7 @@ impl<'a> Form<'a> {
             LABEL_FOR + PORTS,
             PORTS,
             CHECK_EXTERNAL,
+            MONITOR,
             LABEL_FOR + ARGS,
             ARGS,
             LABEL_FOR + VARIABLES,
@@ -1093,6 +1117,16 @@ impl<'a> Form<'a> {
         }
         InvalidateRect(self.h(), null(), 1);
     }
+    // The task and monitor forms keep separate, unsaved paths per choice.
+    unsafe fn swap_target(&self, id: i32, mode: usize) {
+        let previous = self.read(id);
+        let next = {
+            let mut targets = self.targets.borrow_mut();
+            targets.insert(self.mode.replace(mode), previous);
+            targets.remove(&mode).unwrap_or_default()
+        };
+        self.set(id, &next);
+    }
     unsafe fn switch_mode(&self) {
         let mode = self.selected(MODE);
         let old = self.mode.get();
@@ -1101,18 +1135,11 @@ impl<'a> Form<'a> {
         }
         self.updating.set(true);
         self.tips.take();
-        let previous = self.read(TARGET);
-        let next = {
-            let mut targets = self.targets.borrow_mut();
-            targets[old] = previous;
-            std::mem::take(&mut targets[mode])
-        };
+        self.swap_target(TARGET, mode);
         let mut checks = self.external_checks.get();
         checks[old] = self.checked(CHECK_EXTERNAL);
         self.external_checks.set(checks);
         self.check(CHECK_EXTERNAL, checks[mode]);
-        self.mode.set(mode);
-        self.set(TARGET, &next);
         self.mode_fields(mode);
         let compact = !task_kind(mode).is_python();
         let was_compact = !task_kind(old).is_python();
@@ -1429,12 +1456,15 @@ impl<'a> Form<'a> {
         self.set(ROOT, item.map_or("", |item| item.conda_root.as_str()));
         self.update_root();
     }
-    unsafe fn browse(&self, python: bool) {
+    unsafe fn browse(&self, target: i32) {
         let mut path = vec![0u16; 32768];
-        let filter = match (python, task_kind(self.mode.get())) {
-            (true, _) => w!("Python (*.exe)\0*.exe\0\0"),
-            (_, TaskKind::Exe) => w!("可执行程序 (*.exe)\0*.exe\0\0"),
-            (_, TaskKind::Batch) => w!("批处理 (*.bat; *.cmd)\0*.bat;*.cmd\0\0"),
+        let filter = match target {
+            PYTHON => w!("Python (*.exe)\0*.exe\0\0"),
+            MONITOR_TARGET => w!("可执行程序 (*.exe)\0*.exe\0\0"),
+            _ if task_kind(self.mode.get()) == TaskKind::Exe => w!("可执行程序 (*.exe)\0*.exe\0\0"),
+            _ if task_kind(self.mode.get()) == TaskKind::Batch => {
+                w!("批处理 (*.bat; *.cmd)\0*.bat;*.cmd\0\0")
+            }
             _ => w!("Python (*.py; *.pyw)\0*.py;*.pyw\0\0"),
         };
         let mut data = OPENFILENAMEW {
@@ -1448,11 +1478,8 @@ impl<'a> Form<'a> {
         };
         if GetOpenFileNameW(&mut data) != 0 {
             let len = path.iter().position(|&u| u == 0).unwrap_or(path.len());
-            self.set(
-                if python { PYTHON } else { TARGET },
-                &String::from_utf16_lossy(&path[..len]),
-            );
-            if !python {
+            self.set(target, &String::from_utf16_lossy(&path[..len]));
+            if target == TARGET {
                 self.discover();
             }
         } else {
@@ -1472,6 +1499,7 @@ impl<'a> Form<'a> {
     }
     unsafe fn values(&self) -> Result<(), String> {
         match self.body {
+            Body::Monitor(original) => self.read_monitor(original)?,
             Body::Startup(original, cfg) => {
                 let mut draft = original.clone();
                 let selected = self.send(DEPENDS_ON, CB_GETCURSEL, 0, 0);
@@ -1487,8 +1515,8 @@ impl<'a> Form<'a> {
                         .id
                         .clone()
                 };
-                draft.start_delay_secs = seconds(&self.read(START_DELAY), "延迟启动", 0)?;
-                draft.wait_timeout_secs = seconds(&self.read(WAIT_TIMEOUT), "等待超时", 1)?;
+                draft.start_delay_secs = seconds(&self.read(START_DELAY), "延迟启动", 0, 86400)?;
+                draft.wait_timeout_secs = seconds(&self.read(WAIT_TIMEOUT), "等待超时", 1, 86400)?;
                 draft.ready_url = self.read(READY_URL).trim().to_owned();
                 draft.ready_json_array =
                     !draft.ready_url.is_empty() && self.checked(READY_JSON_ARRAY);
@@ -1592,7 +1620,7 @@ impl<'a> Form<'a> {
                     } else {
                         String::new()
                     },
-                    // Preserve the last accepted startup conditions even if the
+                    // Preserve the last accepted task options even if the
                     // user reopened the nested form and then pressed Cancel.
                     ..self.output.borrow().as_ref().unwrap_or(original).clone()
                 };
@@ -1643,7 +1671,9 @@ impl<'a> Form<'a> {
                     EndDialog(self.h(), DELETE_ACTION as isize);
                 }
             }
-            (START_CONDITIONS, BN_CLICKED) => self.edit_startup(),
+            (START_CONDITIONS | MONITOR, BN_CLICKED) => self.edit_options(id),
+            (MONITOR_MODE, CBN_SELCHANGE) => self.update_monitor(),
+            (PICK_MONITOR, BN_CLICKED) => self.browse(MONITOR_TARGET),
             (READY_URL, EN_CHANGE) => self.update_json_option(),
             (SCHEDULE_MODE, CBN_SELCHANGE) => self.update_schedule_fields(&START_ROW),
             (STOP_MODE, CBN_SELCHANGE) => self.update_schedule_fields(&STOP_ROW),
@@ -1657,8 +1687,8 @@ impl<'a> Form<'a> {
                 self.set_schedule(&START_ROW, None);
                 self.set_schedule(&STOP_ROW, None);
             }
-            (PICK_TARGET, BN_CLICKED) => self.browse(false),
-            (PICK_PYTHON, BN_CLICKED) => self.browse(true),
+            (PICK_TARGET, BN_CLICKED) => self.browse(TARGET),
+            (PICK_PYTHON, BN_CLICKED) => self.browse(PYTHON),
             (CONDA, BN_CLICKED) => {
                 self.manual.set(true);
                 self.update_root();
@@ -1831,7 +1861,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CTLCOLORDLG => d.theme.bg as isize,
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let input = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX)
-                || matches!(GetDlgCtrlID(lp as HWND), ROOT | SCHEDULE_TIME | STOP_TIME);
+                || matches!(
+                    GetDlgCtrlID(lp as HWND),
+                    ROOT | SCHEDULE_TIME
+                        | STOP_TIME
+                        | MONITOR_TARGET
+                        | MONITOR_INTERVAL
+                        | MONITOR_TIMEOUT
+                );
             SetBkColor(wp as HDC, if input { INPUT } else { BG });
             SetTextColor(wp as HDC, TEXT);
             if input {
@@ -1884,11 +1921,13 @@ mod tests {
     #[test]
     fn startup_seconds_and_upstream_choices() {
         for value in ["", "-1", "+2", "2.4", "86401", "1 2", "999999999999999"] {
-            assert!(seconds(value, "延迟", 0).is_err(), "{value}");
+            assert!(seconds(value, "延迟", 0, 86400).is_err(), "{value}");
         }
-        assert_eq!(seconds("0", "延迟", 0), Ok(0));
-        assert!(seconds("0", "超时", 1).is_err());
-        assert_eq!(seconds(" 86400 ", "超时", 1), Ok(86400));
+        assert_eq!(seconds("0", "延迟", 0, 86400), Ok(0));
+        assert!(seconds("0", "超时", 1, 86400).is_err());
+        assert_eq!(seconds(" 86400 ", "超时", 1, 86400), Ok(86400));
+        assert!(seconds("3601", "间隔", 1, 3600).is_err());
+        assert_eq!(seconds("3600", "间隔", 1, 3600), Ok(3600));
         let mut cfg = Config::default();
         cfg.tabs.push(Tab::empty("b".into(), "测试".into(), 1));
         for tab in &mut cfg.tabs {

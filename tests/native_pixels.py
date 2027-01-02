@@ -35,7 +35,7 @@ def compare(old,new):
             send(a,h,WM_COMMAND,1006)
             wait_for(a,lambda:log_windows(a,h),'four')
             capture('four')
-            for x,y in [(1220,20),(1170,20),(788,20),(550,60),(1150,435),(240,20)]*5:
+            for x,y in [(1232,20),(1185,20),(1065,20),(550,60),(1150,435),(189,20)]*5:
                 send(a,h,wc.WM_MOUSEMOVE,0,(y<<16)|x)
                 gui.UpdateWindow(h)
             capture('after_hover')

@@ -252,6 +252,7 @@ impl App {
         s.state = "starting";
         s.code = None;
         s.pid = None;
+        s.can_input = false;
         if let Some(w) = s.widgets.as_mut() {
             w.input_enabled(false);
             w.log.set_filter("");
@@ -479,7 +480,7 @@ impl App {
                         }
                     }
                     5 => {
-                        if self.panes.get(&key).is_some_and(|s| s.state == "running") {
+                        if self.panes.get(&key).is_some_and(Session::running) {
                             self.start_by_id(&key, true)
                         }
                     }

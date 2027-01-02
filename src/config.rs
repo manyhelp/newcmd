@@ -43,6 +43,42 @@ pub fn clean_target(value: &str) -> &str {
     value.trim_matches(|ch:char| ch.is_whitespace() || matches!(ch, '"' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMode {
+    #[default]
+    Main,
+    Tree,
+    Exe,
+    Tcp,
+    Http,
+}
+
+impl MonitorMode {
+    fn is_main(&self) -> bool {
+        *self == Self::Main
+    }
+}
+
+fn default_interval(value: &u32) -> bool {
+    *value == 5
+}
+fn default_timeout(value: &u32) -> bool {
+    *value == 60
+}
+
+pub fn monitor_address(value: &str) -> Option<std::net::SocketAddr> {
+    let value = value.trim();
+    let address = if let Some((name, port)) = value.rsplit_once(':')
+        && name.eq_ignore_ascii_case("localhost")
+    {
+        std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().ok()?))
+    } else {
+        value.parse().ok()?
+    };
+    (address.port() != 0 && !address.ip().is_unspecified()).then_some(address)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pane {
@@ -56,6 +92,14 @@ pub struct Pane {
     pub schedule: Option<Schedule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_schedule: Option<Schedule>,
+    #[serde(skip_serializing_if = "MonitorMode::is_main")]
+    pub monitor_mode: MonitorMode,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub monitor_target: String,
+    #[serde(skip_serializing_if = "default_interval")]
+    pub monitor_interval_secs: u32,
+    #[serde(skip_serializing_if = "default_timeout")]
+    pub monitor_timeout_secs: u32,
     pub depends_on: String,
     pub ready_url: String,
     pub ready_json_array: bool,
@@ -92,6 +136,10 @@ impl Default for Pane {
             auto_start: false,
             schedule: None,
             stop_schedule: None,
+            monitor_mode: MonitorMode::Main,
+            monitor_target: String::new(),
+            monitor_interval_secs: 5,
+            monitor_timeout_secs: 60,
             depends_on: String::new(),
             ready_url: String::new(),
             ready_json_array: false,
@@ -137,7 +185,48 @@ impl Pane {
         adjusted == *other
     }
 
+    pub fn validate_monitor(&self) -> Result<(), String> {
+        use MonitorMode::*;
+        match self.monitor_mode {
+            Main | Tree => return Ok(()),
+            Exe => {
+                let target = clean_target(&self.monitor_target);
+                let path = Path::new(target);
+                let bare = !target.contains(['/', '\\', ':']);
+                if (!bare && !path.is_absolute())
+                    || target.contains(['*', '?', '"', '<', '>', '|'])
+                    || target.chars().any(char::is_control)
+                    || target.ends_with(['/', '\\'])
+                    || !path
+                        .extension()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("exe"))
+                    || path
+                        .components()
+                        .any(|v| matches!(v, std::path::Component::ParentDir))
+                {
+                    return Err("监控目标请填写程序名（如 worker.exe）或 EXE 绝对路径。".into());
+                }
+            }
+            Tcp => {
+                monitor_address(&self.monitor_target)
+                    .ok_or("TCP 监控地址应为 IP:端口，如 127.0.0.1:8080 或 [::1]:8080。")?;
+            }
+            Http => crate::readiness::validate_url(self.monitor_target.trim())
+                .map_err(|error| error.replace("就绪地址", "HTTP 监控地址"))?,
+        }
+        if matches!(self.monitor_mode, Tcp | Http)
+            && !(1..=3600).contains(&self.monitor_interval_secs)
+        {
+            return Err("监控间隔范围为 1～3600 秒。".into());
+        }
+        if !(1..=86400).contains(&self.monitor_timeout_secs) {
+            return Err("监控启动超时范围为 1～86400 秒。".into());
+        }
+        Ok(())
+    }
+
     pub fn validate_options(&self) -> Result<(), String> {
+        self.validate_monitor()?;
         self.validate_schedules()?;
         if self.start_delay_secs > 86_400 || !(1..=86_400).contains(&self.wait_timeout_secs) {
             return Err("延迟范围为 0～86400 秒，等待超时范围为 1～86400 秒".into());
@@ -438,6 +527,74 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_panes_skip_new_fields_and_live_changes_wait_for_restart() {
+        let base: Pane = serde_json::from_str(r#"{"id":"task"}"#).unwrap();
+        assert_eq!(base.monitor_mode, MonitorMode::Main);
+        assert_eq!(
+            (base.monitor_interval_secs, base.monitor_timeout_secs),
+            (5, 60)
+        );
+        assert!(!serde_json::to_string(&base).unwrap().contains("monitor_"));
+        let mut pane = base.clone();
+        for name in ["main", "tree", "exe", "tcp", "http"] {
+            pane.monitor_mode = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(serde_json::to_value(pane.monitor_mode).unwrap(), name);
+            assert_eq!(base.same_task(&pane), name == "main");
+            let roundtrip: Pane =
+                serde_json::from_value(serde_json::to_value(&pane).unwrap()).unwrap();
+            assert_eq!(roundtrip, pane);
+        }
+    }
+    #[test]
+    fn validate_monitor_targets_without_opening_anything() {
+        use MonitorMode::*;
+        let mut p = Pane::default();
+        for (mode, ok, bad) in [
+            (
+                Exe,
+                ["任务.EXE", r"D:\App Dir\a.exe", r"\\srv\share\app.exe"],
+                [r".\bad.exe", "*.exe", "a.bat"],
+            ),
+            (
+                Tcp,
+                ["[::1]:42", "localhost:65535", "192.0.2.5:1"],
+                ["::1:42", "0.0.0.0:8", "127.0.0.1:0"],
+            ),
+            (
+                Http,
+                [
+                    "https://example.org",
+                    "http://[::1]/health",
+                    "http://127.0.0.1:8/",
+                ],
+                ["http://user@a", "file:///test", "http://x/#a"],
+            ),
+        ] {
+            p.monitor_mode = mode;
+            for target in ok {
+                p.monitor_target = target.into();
+                p.validate_monitor().unwrap();
+            }
+            for target in bad {
+                p.monitor_target = target.into();
+                assert!(p.validate_monitor().is_err());
+            }
+        }
+        p.monitor_target = "https://example.org".into();
+        for (interval, timeout, valid) in [
+            (1, 1, true),
+            (3600, 86400, true),
+            (3601, 1, false),
+            (1, 0, false),
+            (0, 1, false),
+            (1, 86401, false),
+        ] {
+            p.monitor_interval_secs = interval;
+            p.monitor_timeout_secs = timeout;
+            assert_eq!(p.validate_monitor().is_ok(), valid);
+        }
+    }
     #[test]
     fn config_replace_retries_only_transient_errors_and_stops() {
         let attempts = |codes: &[i32]| {

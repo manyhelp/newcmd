@@ -146,6 +146,44 @@ fn check_array(request: &Handle, start: Instant) -> Result<(), String> {
 }
 
 pub fn probe(url: &str, json_array: bool) -> Result<(), String> {
+    request(url, json_array, false)
+}
+
+pub fn healthy(url: &str) -> bool {
+    request(url, false, true).is_ok()
+}
+
+// Repeatedly unloading the last WinHTTP session left growing numbers of
+// event handles during restart tests. Keep one lazy session for the process.
+// SAFETY: WinHTTP allows independent connections on one session across
+// threads. Publish only after setup, never mutate it, and keep connection
+// and request handles local to each call. Failed setup can be retried.
+struct Session(Handle);
+unsafe impl Send for Session {}
+unsafe impl Sync for Session {}
+
+fn shared_session() -> Result<&'static Handle, String> {
+    use std::sync::OnceLock;
+    static HTTP: OnceLock<Session> = OnceLock::new();
+    if let Some(session) = HTTP.get() {
+        return Ok(&session.0);
+    }
+    let handle = unsafe {
+        let session = Handle::new(WinHttpOpen(
+            w!("NewCmd"),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            null(),
+            null(),
+            0,
+        ))?;
+        check(WinHttpSetTimeouts(session.0, 1000, 1000, 1000, 1500))?;
+        session
+    };
+    // A concurrent first caller may have won. Drop the unused session.
+    Ok(&HTTP.get_or_init(|| Session(handle)).0)
+}
+
+fn request(url: &str, json_array: bool, any_success: bool) -> Result<(), String> {
     let ep = endpoint(url)?;
     let start = Instant::now();
     let host: Vec<u16> = ep.host.encode_utf16().chain([0]).collect();
@@ -155,22 +193,17 @@ pub fn probe(url: &str, json_array: bool) -> Result<(), String> {
     }
     path.extend(ep.path.encode_utf16().chain([0]));
     let flags = if ep.secure { WINHTTP_FLAG_SECURE } else { 0 };
-    let disabled =
-        WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
+    let disabled = WINHTTP_DISABLE_AUTHENTICATION
+        | WINHTTP_DISABLE_COOKIES
+        | WINHTTP_DISABLE_REDIRECTS
+        | WINHTTP_DISABLE_KEEP_ALIVE;
     let mut status = 0u32;
     let mut size = size_of::<u32>() as u32;
 
     // Session is synchronous. Strings and output buffers live across each call, and
     // child handles close in reverse declaration order, including on early returns.
+    let session = shared_session()?;
     unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("NewCmd"),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        check(WinHttpSetTimeouts(session.0, 1000, 1000, 1000, 1500))?;
         let connection = Handle::new(WinHttpConnect(session.0, host.as_ptr(), ep.port, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
@@ -197,7 +230,7 @@ pub fn probe(url: &str, json_array: bool) -> Result<(), String> {
             &mut size,
             null_mut(),
         ))?;
-        if status != 200 {
+        if status != 200 && !(any_success && (200..300).contains(&status)) {
             return Err(format!("就绪接口返回 HTTP {status}"));
         }
         if json_array {
@@ -210,6 +243,37 @@ pub fn probe(url: &str, json_array: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitor_accepts_204_but_startup_still_requires_200() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let responder = std::thread::spawn(move || {
+            for status in ["204 No Content", "204 No Content", "302 Found", "200 OK"] {
+                let (mut client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = [0u8; 2048];
+                let mut n = 0;
+                while !bytes[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = client.read(&mut bytes[n..]).unwrap();
+                    assert!(read > 0);
+                    n += read;
+                }
+                write!(
+                    client,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        assert!(healthy(&url));
+        assert!(probe(&url, false).is_err());
+        assert!(!healthy(&url));
+        assert!(probe(&url, false).is_ok());
+        responder.join().unwrap();
+    }
 
     #[test]
     fn url_policy_and_ports() {

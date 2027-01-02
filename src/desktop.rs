@@ -213,6 +213,7 @@ struct Session {
     query: String,
     message_text: Option<(String, &'static str)>,
     pid: Option<u32>,
+    can_input: bool,
     started: u64,
     code: Option<i32>,
     search: bool,
@@ -273,8 +274,14 @@ impl Session {
         Some(w)
     }
 
+    fn running(&self) -> bool {
+        matches!(
+            self.state,
+            "running" | "checking" | "unhealthy" | "observing"
+        )
+    }
     fn active(&self) -> bool {
-        self.pending || matches!(self.state, "running" | "starting" | "stopping")
+        self.pending || self.running() || matches!(self.state, "starting" | "stopping")
     }
     fn message(&mut self, msg: &str, stream: &'static str) {
         self.message_text = Some((msg.to_string(), stream));
@@ -555,10 +562,11 @@ impl App {
                 self.live_edits.remove(&snap.id);
             }
             s.pid = snap.pid;
+            s.can_input = snap.can_input;
             s.code = snap.code;
             s.started = snap.started;
             if let Some(w) = s.widgets.as_mut() {
-                w.input_enabled(s.state == "running" && s.pid.is_some());
+                w.input_enabled(s.can_input);
                 if w.shown && !muted && (s.cursor != snap.cursor || snap.reset) {
                     s.cursor = snap.cursor;
                     bytes += snap.chunks.iter().map(|c| c.text.len()).sum::<usize>();
@@ -747,7 +755,7 @@ impl App {
                             0,
                         );
                     }
-                    w.input_enabled(state.state == "running" && state.pid.is_some());
+                    w.input_enabled(state.can_input && state.running());
                     w
                 } else {
                     Widgets::new(

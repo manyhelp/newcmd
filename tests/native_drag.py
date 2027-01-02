@@ -126,12 +126,12 @@ def exercise(exe, profile, panes, reopened):
 
 
 def check_scroll(binary):
-    # At 880 DIPs the strip shows four 82-DIP tabs. Holding the pointer
+    # At 880 DIPs the strip shows seven 77-DIP tabs. Holding the pointer
     # near its edge must reveal more tabs without committing an edit.
     require(not gui.FindWindow(CLASS_NAME, None), 'NewCmd already open')
     exe, profile, panes = setup(binary)
     tabs = [dict(id=f't{i}', name=f'开发组 {i+1}', layout=1,
-                 panes=[dict(id=f'p{i}-{k}') for k in range(4)]) for i in range(8)]
+                 panes=[dict(id=f'p{i}-{k}') for k in range(4)]) for i in range(11)]
     profile.write_text(json.dumps(dict(active='t0', tabs=tabs, font_size=14,
                                        close_to_tray=False)), encoding='utf8')
     before = profile.read_bytes()
@@ -149,14 +149,19 @@ def check_scroll(binary):
         time.sleep(.2)
         gui.UpdateWindow(h)
 
+        edge = 6 + 7 * 77 - 4
+
         def start():
             send(app, h, wc.WM_LBUTTONDOWN, 1, (22 << 16) + 44)
-            send(app, h, wc.WM_MOUSEMOVE, 1, (22 << 16) + 330)
+            send(app, h, wc.WM_MOUSEMOVE, 1, (22 << 16) + edge)
 
         def release():
-            send(app, h, wc.WM_LBUTTONUP, 0, (22 << 16) + 330)
+            send(app, h, wc.WM_LBUTTONUP, 0, (22 << 16) + edge)
 
         start()
+        if '--capture' in sys.argv:
+            from native_tabs import strip
+            strip(h, 'tabs-drag')
         gui.PostMessage(h, wc.WM_KEYDOWN, wc.VK_ESCAPE, 0)
         time.sleep(.12)
         release()
@@ -171,8 +176,8 @@ def check_scroll(binary):
         release()
         cfg = json.loads(profile.read_text(encoding='utf8'))
         order = [t['id'] for t in cfg['tabs']]
-        require(order.index('t0') >= 4 and cfg['active'] == 't0', f'Edge scroll failed: {order}')
-        require([x for x in order if x != 't0'] == [f't{i}' for i in range(1, 8)],
+        require(order.index('t0') >= 7 and cfg['active'] == 't0', f'Edge scroll failed: {order}')
+        require([x for x in order if x != 't0'] == [f't{i}' for i in range(1, len(tabs))],
                 'Unrelated tabs changed order')
         require(not app.children(), 'Unexpected process')
         send(app, h, WM_CLOSE)

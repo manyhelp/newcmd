@@ -3,7 +3,8 @@
 use super::*;
 
 pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'static str> {
-    let kind = task_kind(mode);
+    // Only task forms index TASK_TYPES. The monitor combo has its own order.
+    let kind = || task_kind(mode);
     let text = match (body, id) {
         (Body::Tab(_), NAME) => {
             "给这组任务取个易认的名字，例如「日常服务」。改名不影响任务和启动顺序。"
@@ -38,17 +39,17 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
         (Body::Task(..), MODE) => {
             "选择 Python 脚本、EXE 程序或 BAT/CMD 批处理。程序和批处理无需配置 Python。"
         }
-        (Body::Task(..), TARGET | TARGET_LABEL | PICK_TARGET) if kind == TaskKind::Exe => {
+        (Body::Task(..), TARGET | TARGET_LABEL | PICK_TARGET) if kind() == TaskKind::Exe => {
             "选择 .exe 或粘贴程序路径。命令行参数请单独填在「程序参数」中。"
         }
-        (Body::Task(..), TARGET | TARGET_LABEL | PICK_TARGET) if kind == TaskKind::Batch => {
+        (Body::Task(..), TARGET | TARGET_LABEL | PICK_TARGET) if kind() == TaskKind::Batch => {
             "选择可信的 .bat 或 .cmd 文件，由系统命令解释器执行。路径中不能包含百分号。"
         }
         (Body::Task(..), TARGET | TARGET_LABEL) => {
             "填写 .py 或 .pyw 文件路径。使用相对路径时，请填写完整的工作目录。"
         }
         (Body::Task(..), PICK_TARGET) => "选择要运行的 .py 或 .pyw 文件。",
-        (Body::Task(..), CWD) if !kind.is_python() => {
+        (Body::Task(..), CWD) if !kind().is_python() => {
             "留空使用目标所在目录。相对工作目录以 NewCmd 所在目录为准，相对目标路径从工作目录查找。"
         }
         (Body::Task(..), CWD) => {
@@ -78,16 +79,16 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
         (Body::Task(..), PORTS) => {
             "启动前检查这些 TCP 端口是否空闲。被占用时取消启动。只填本任务需要占用的端口，例如 8080, 8081。留空不检查。"
         }
-        (Body::Task(..), CHECK_EXTERNAL) if kind == TaskKind::Exe => {
+        (Body::Task(..), CHECK_EXTERNAL) if kind() == TaskKind::Exe => {
             "启动前检查是否已有同名 EXE 运行，防止重复启动。其他目录的同名程序也会被拦截。"
         }
-        (Body::Task(..), CHECK_EXTERNAL) if kind == TaskKind::Batch => {
+        (Body::Task(..), CHECK_EXTERNAL) if kind() == TaskKind::Batch => {
             "检查同名 BAT 或 CMD 批处理是否正在运行，防止重复启动。可同时设置端口检查。"
         }
         (Body::Task(..), CHECK_EXTERNAL) => {
             "检查已运行的同名脚本。不同目录的 main.py 也会被拦截。若要同时运行，请在两个任务里都取消勾选。"
         }
-        (Body::Task(..), ARGS) if kind == TaskKind::Batch => {
+        (Body::Task(..), ARGS) if kind() == TaskKind::Batch => {
             "传给批处理的参数，每行一个。含空格也无需加引号。参数不能包含百分号或英文双引号。"
         }
         (Body::Task(..), ARGS) => {
@@ -105,14 +106,36 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
         (Body::Task(..), START_CONDITIONS) => {
             "分别设置每天或每周定时启动和停止。还可以设置启动前等待的任务、就绪地址和延迟秒数。"
         }
+        (Body::Task(..), MONITOR) => {
+            "选择任务启动后如何判断运行状态。启动器提前退出时可选进程树、指定 EXE、TCP 端口或 HTTP 接口。"
+        }
         (Body::Task(..), DELETE_ACTION) => "清空此窗格的任务设置，磁盘上的文件仍会保留。",
         (Body::Task(_, _, true), IDOK) => {
-            "保存时当前进程继续运行。定时停止对当前进程生效，修改后的命令在下次启动时使用。"
+            "保存时当前进程继续运行。定时停止对当前进程生效，命令和进程监控设置在下次启动时使用。"
         }
         (Body::Task(..), IDOK) => "保存这个窗格的配置。想现在运行，请回到窗格点 ▶。",
 
+        (Body::Monitor(..), MONITOR_MODE | MONITOR) => {
+            "主进程退出会清理受管子进程。进程树会等它们退出。停止任务只会结束受管进程，不会杀掉外部程序。"
+        }
+        (Body::Monitor(..), MONITOR_TARGET) => {
+            "指定 EXE 填文件名或完整路径。TCP 填 IP 或 localhost 加端口。HTTP 填只读接口地址，勿含密钥。"
+        }
+        (Body::Monitor(..), PICK_MONITOR) => {
+            "选择要监测的 EXE 文件。若目标由其他程序代为启动，请填写完整路径。"
+        }
+        (Body::Monitor(..), MONITOR_INTERVAL) => {
+            "TCP 和 HTTP 每隔多少秒检查一次，范围 1 到 3600 秒，默认 5 秒。间隔越长，请求越少。"
+        }
+        (Body::Monitor(..), MONITOR_TIMEOUT) => {
+            "启动后等待目标首次出现或可用的时限，范围 1 到 86400 秒，默认 60 秒。超时不会强制停止仍在运行的进程。"
+        }
+        (Body::Monitor(..), IDOK) => {
+            "将监控设置带回任务配置窗口。点「保存」后，下次启动任务时生效。"
+        }
+
         (Body::Startup(..), DEPENDS_ON) => {
-            "等所选任务的进程运行后再继续。可以跨标签选择。请确保它已启动或勾选了自动启动，这里不会代为启动它。"
+            "等待所选任务运行。若上游设置了指定 EXE、TCP 或 HTTP 监控，还会等待目标就绪。可以跨标签选择，不会代为启动上游。"
         }
         (Body::Startup(..), READY_URL) => {
             "填写可重复访问的 HTTP 或 HTTPS 接口。收到 HTTP 200 才继续。留空可跳过接口检查。"
@@ -136,7 +159,7 @@ pub(super) fn for_control(body: &Body<'_>, id: i32, mode: usize) -> Option<&'sta
             "选择「每周」后，至少勾选一天。例如勾选周一至周五，每周这五天都会在同一时间尝试启动。"
         }
         (Body::Startup(..), STOP_MODE) => {
-            "到点执行本窗格的「停止」，包括子进程。若还在等待启动则取消等待。可单独启用，选「关闭」仅取消定时停止。"
+            "到点停止本窗格管理的进程或取消等待，不结束外部程序。可单独启用，选「关闭」仅取消定时停止。"
         }
         (Body::Startup(..), STOP_TIME) => {
             "按本机 24 小时制输入停止时间，例如 18:00。启动延迟不会推迟停止时间。同一天的启停时间不能相同。"
@@ -195,7 +218,19 @@ mod tests {
                     CHECK_EXTERNAL,
                     AUTO_START,
                     START_CONDITIONS,
+                    MONITOR,
                     DELETE_ACTION,
+                ],
+            ),
+            (
+                Body::Monitor(pane),
+                vec![
+                    MONITOR_MODE,
+                    MONITOR_TARGET,
+                    MONITOR_INTERVAL,
+                    MONITOR_TIMEOUT,
+                    PICK_MONITOR,
+                    MONITOR,
                 ],
             ),
             (
@@ -239,6 +274,9 @@ mod tests {
         let mut batch = pane.clone();
         batch.kind = TaskKind::Batch;
         batch.script = "demo.cmd".to_owned();
+        let mut http = pane.clone();
+        http.monitor_mode = crate::config::MonitorMode::Http;
+        http.monitor_target = "http://127.0.0.1:8080/health".into();
         // Create the same controls without making the dialog visible or modal.
         for body in [
             Body::Tab(None),
@@ -250,6 +288,8 @@ mod tests {
             Body::Task(&exe, &cfg, false),
             Body::Task(&batch, &cfg, false),
             Body::Startup(&pane, &cfg),
+            Body::Monitor(&pane),
+            Body::Monitor(&http),
         ] {
             let form = Form::new(null_mut(), body);
             let template = Template {

@@ -132,7 +132,7 @@ def main(binary,label):
             for i in range(240):
                 if i%24==0:read()
                 time.sleep(max(0,start+i/40-time.perf_counter()))
-                send(app,h,wc.WM_MOUSEMOVE,0,(22<<16)+(1080 if i%2 else 1228))
+                send(app,h,wc.WM_MOUSEMOVE,0,(22<<16)+(1110 if i%2 else 1228))
                 gui.UpdateWindow(h)
             send(app,h,wc.WM_MOUSELEAVE)
             gui.UpdateWindow(h)

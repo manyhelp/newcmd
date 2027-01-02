@@ -1,5 +1,7 @@
 //! One isolated Windows job and a bounded, incremental transcript per pane.
 use crate::launch::Launch;
+#[path = "monitor.rs"]
+mod monitor;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -105,6 +107,7 @@ impl Replay {
 
 pub struct Snapshot {
     pub id: String,
+    pub can_input: bool,
     pub state: &'static str,
     pub pid: Option<u32>,
     pub code: Option<i32>,
@@ -345,6 +348,7 @@ struct Run {
     changed: Arc<Notify>,
     visible: bool,
     job: Option<OwnedHandle>,
+    monitor: Option<Box<monitor::Watch>>,
     input: Option<Input>,
     readers: u8,
     exit: Option<io::Result<ExitStatus>>,
@@ -368,6 +372,7 @@ impl Run {
                 ..Transcript::default()
             },
             job: None,
+            monitor: None,
             input: None,
             readers: 2,
             exit: None,
@@ -395,7 +400,7 @@ impl Run {
     // The process and the two pipes can signal in any order. Publish the
     // terminal state only once all output (including a partial line) is in.
     fn finish_if_drained(&mut self) {
-        if self.readers != 0 {
+        if self.readers != 0 || self.monitor.is_some() {
             return;
         }
         let Some(status) = self.exit.take() else {
@@ -418,8 +423,10 @@ impl Run {
         if self.state == "running" {
             self.state = "stopping";
             self.input.take();
+            self.monitor.take();
             // Non-inheritable and never cloned. Closing the last handle stops only this job.
             self.job.take();
+            self.finish_if_drained();
             self.changed.notify_one();
         }
     }
@@ -445,9 +452,18 @@ pub struct Host {
 pub(crate) struct RegisteredRun(SharedRun);
 
 impl RegisteredRun {
+    #[cfg(test)]
     pub fn start(self, command: impl Into<Launch>) -> Result<(), String> {
+        self.start_task(command.into(), None)
+    }
+
+    pub fn start_task(
+        self,
+        command: Launch,
+        pane: Option<&crate::config::Pane>,
+    ) -> Result<(), String> {
         let run = self.0;
-        launch(command.into(), run.clone()).map_err(|err| {
+        launch(command, run.clone(), pane).map_err(|err| {
             let mut run = run.lock().unwrap();
             let message = format!("启动失败：{err}");
             run.state = if run.state == "stopping" {
@@ -637,7 +653,8 @@ impl Host {
                 };
                 Snapshot {
                     id,
-                    state: run.state,
+                    can_input: run.state == "running" && run.input.is_some(),
+                    state: run.monitor.as_ref().map_or(run.state, |m| m.state()),
                     pid: run.pid,
                     code: run.code,
                     started: run.started,
@@ -657,7 +674,11 @@ impl Host {
     pub fn running_pid(&self, id: &str) -> Option<u32> {
         let run = self.lookup(id)?;
         let run = run.lock().unwrap();
-        if run.state == "running" && run.exit.is_none() {
+        if run.state != "running" {
+            None
+        } else if let Some(monitor) = &run.monitor {
+            monitor.ready_id()
+        } else if run.exit.is_none() {
             run.pid
         } else {
             None
@@ -719,7 +740,7 @@ fn create_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-fn launch(command: Launch, run: SharedRun) -> io::Result<()> {
+fn launch(command: Launch, run: SharedRun, pane: Option<&crate::config::Pane>) -> io::Result<()> {
     let job = create_job()?;
     let native = !command.kind.is_python();
     let mut child = crate::compact_job::spawn(command, &job)?;
@@ -732,11 +753,13 @@ fn launch(command: Launch, run: SharedRun) -> io::Result<()> {
         return Err(io::Error::other("启动已取消"));
     }
     let pid = child.id();
+    let watch = monitor::Watch::new(pane, &child, &job, &run)?;
     // The run lock prevents even an immediate exit racing publication.
     resume_monitored(child, run.clone())?;
     state.job = Some(job);
     state.input = Some(Input::Idle(stdin));
     state.pid = Some(pid);
+    state.monitor = watch;
     state.changed.notify_one();
     Ok(())
 }
@@ -785,11 +808,17 @@ unsafe extern "system" fn on_exit(
     };
     let status = ctx.child.wait();
     let mut state = ctx.run.lock().unwrap_or_else(|e| e.into_inner());
-    // Descendants may still own writers. Close the job first and let each
-    // reader report EOF independently; never join a reader on a pool worker.
-    state.job.take();
     state.input.take();
     state.exit = Some(status);
+    if let Some(watch) = &state.monitor {
+        let pid = watch.followed_pid();
+        watch.wake();
+        state.pid = pid;
+        state.changed.notify_one();
+    } else {
+        // Legacy mode: release the job even if descendants still own pipes.
+        state.job.take();
+    }
     state.finish_if_drained();
 }
 
@@ -890,6 +919,37 @@ mod tests {
 
     fn snapshot(host: &Host) -> Snapshot {
         host.snapshots(&HashMap::new(), None, &[]).pop().unwrap()
+    }
+
+    #[test]
+    fn monitored_child_keeps_output_and_its_own_exit_code() {
+        use crate::config::{MonitorMode, Pane};
+        let host = Host::default();
+        let pane = Pane {
+            monitor_mode: MonitorMode::Exe,
+            monitor_target: "python.exe".into(),
+            ..Pane::default()
+        };
+        let command = python(
+            r#"import sys,subprocess
+subprocess.Popen([sys.executable, '-I', '-S', '-c', "import time;time.sleep(3);print('last child line');exit_code=7;raise SystemExit(exit_code)"])"#,
+        );
+        host.register("child".into())
+            .unwrap()
+            .start_task(command.into(), Some(&pane))
+            .unwrap();
+        until(|| host.running_pid("child").is_some() && !snapshot(&host).can_input);
+        assert!(host.active("child"));
+        until(|| !host.active("child"));
+        let result = snapshot(&host);
+        assert_eq!(result.state, "failed");
+        assert_eq!(result.code, Some(7));
+        assert!(
+            result
+                .chunks
+                .iter()
+                .any(|c| c.text.contains("last child line"))
+        );
     }
 
     #[test]

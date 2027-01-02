@@ -21,6 +21,26 @@ def shot(hwnd,name):
     gui.ReleaseDC(hwnd,dc)
     gui.DeleteObject(bitmap.GetHandle())
 
+
+def change_layout(app, hwnd, pencil_x, panes):
+    """Use the tab editor in the disposable window, never the desktop pointer."""
+    def editor():
+        found = []
+        gui.EnumWindows(lambda w, _: found.append(w) if owns(app, w) and visible(w)
+                        and gui.GetClassName(w) == '#32770' else None, None)
+        return found[0] if len(found) == 1 else None
+
+    for message, flag in ((con.WM_LBUTTONDOWN, 1), (con.WM_LBUTTONUP, 0)):
+        send(app, hwnd, message, flag, (22 << 16) + pencil_x)
+    dialog = wait_for(app, editor, 'tab editor')
+    combo = gui.GetDlgItem(dialog, 102)
+    require(send(app, combo, con.CB_GETCOUNT) == 4, 'expected all four pane layouts')
+    send(app, combo, con.CB_SETCURSEL, panes - 1)
+    send(app, dialog, WM_COMMAND, 102 | (con.CBN_SELCHANGE << 16), combo)
+    send(app, dialog, WM_COMMAND, 1, gui.GetDlgItem(dialog, 1))
+    wait_for(app, lambda: not gui.IsWindow(dialog), 'save tab layout')
+
+
 if __name__=='__main__':
     project=WORK/("native-layout-"+str(time.time_ns()))
     project.mkdir()
@@ -53,18 +73,18 @@ time.sleep(100)
             send(app,hwnd,0x201,1,(y<<16)+x)
             send(app,hwnd,0x202,0,(y<<16)+x)
             time.sleep(.18)
-        def command(id):send(app,hwnd,WM_COMMAND,id)
         def children():return [c for c in app.children() if c.name().lower()=='python.exe']
+        require(get_dpi(hwnd)==96, 'This coordinate check requires 100% scaling')
         assert app.environ()['LOCALAPPDATA']==str(project)
         time.sleep(.3)
         shot(hwnd,'native-idle')
-        click(1170,22)
+        click(1250-65,22)
         wait_for(app,lambda:len(children())==3,"click group start")
         time.sleep(1.8)
         shot(hwnd,'native-three')
-        click(1005,22)
+        change_layout(app, hwnd, 6 + 4 * 144 + 24 + 26 + 13, 4)
         wait_for(app,lambda:log_windows(app,hwnd),'four')
-        click(1170,22)
+        click(1250-65,22)
         wait_for(app,lambda:len(children())==4,'start fourth')
         wait_for(app,lambda:(logs:=log_windows(app,hwnd)) and all('就绪' in log_text(app,w) for w in logs),'four tails')
         shot(hwnd,'native-four')
@@ -85,7 +105,7 @@ time.sleep(100)
             assert windows
             print('Viewport',gui.GetClientRect(hwnd), 'logs', [gui.GetClientRect(a)[2:] for a in windows])
             if w==880:shot(hwnd,'native-small')
-        click(1080,22)
+        click(1250-131,22)
         wait_for(app,lambda:not children(),"toolbar stop")
         print('Native pointer test passed')
     finally:

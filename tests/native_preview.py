@@ -1,5 +1,5 @@
 ﻿from native_layout import setup as layout_setup,Window,gui
-from native_visual import shot
+from native_visual import change_layout, shot
 from native_perf import *
 exe, profile, panes=layout_setup(sys.argv[1])
 config=json.loads(profile.read_text('utf-8'))
@@ -16,6 +16,8 @@ try:
     w=Window(psutil.Process(p.pid),exe,profile,panes)
     a,h=w.app,w.main
     viewport(a,h,True)
+    require(get_dpi(h)==96, 'This coordinate check requires 100% scaling')
+    pencil=6+144+26+13  # One tab without the all-tabs menu.
     def click(x,y):
         require(owns(a,h),'not test instance')
         send(a,h,0x201,1,(y<<16)+x)
@@ -54,19 +56,19 @@ try:
         wait_for(a,lambda:not dialog(),'return')
     w.check(2)
     for n in [1,2,3,4,2]:
-        click(814+(n-1)*56+28,22)
+        change_layout(a,h,pencil,n)
         w.check(n)
-    inspect(212,20,102,'tab233')
+    inspect(pencil,20,102,'tab233')
     w.command(1003)
     wait_for(a,lambda:len(a.children())==2,'two processes')
     time.sleep(.8)
     shot(h,'two231')
     inspect(565,65,103,'edit232')
-    inspect(1228,22,120,'limits231')
-    click(840,22)
+    inspect(1250-18,22,120,'limits231')
+    change_layout(a,h,pencil,1)
     w.check(1)
     shot(h,'one231')
-    click(895,22)
+    change_layout(a,h,pencil,2)
     w.check(2)
     require(len(a.children())==2,'workers changed')
     w.command(1004)
@@ -74,7 +76,7 @@ try:
     time.sleep(.6)
     send(a,h,WM_CLOSE)
     require(p.wait(timeout=4)==0,'exit')
-    print('PASS four actual layout buttons, tab settings, editor while running, history settings and visible-only toggle')
+    print('PASS four layouts via pencil, tab settings, editor while running, history settings and visible-only toggle')
 finally:
     if p.poll() is None:
         p.terminate()

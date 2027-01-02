@@ -10,8 +10,10 @@ mod gpu;
 mod guard;
 mod hints;
 mod host;
+mod job_watch;
 mod launch;
 mod logview;
+mod monitor_exe;
 mod python;
 mod readiness;
 mod schedule;
@@ -160,7 +162,7 @@ impl Controller {
             }
             self.host.register(pane.id.clone())?
         };
-        run.start(command)
+        run.start_task(command, Some(pane))
     }
 
     fn stop(&self, id: &str) -> Result<(), String> {

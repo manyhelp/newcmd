@@ -23,8 +23,12 @@ const TIMER_WIDTH: i32 = 148;
 const TAB_LEFT: i32 = 6;
 const TAB_MIN: i32 = 76;
 const NAV: i32 = 24;
-const WIDE_TOOLS: i32 = 497;
-const COMPACT_TOOLS: i32 = 409;
+const TAB_ACTION: i32 = 26;
+const TRAY_WIDTH: i32 = 38;
+const GROUP_WIDTH: i32 = 62;
+const SETTINGS_WIDTH: i32 = 28;
+const GAP: i32 = 4;
+const RIGHT_TOOLS: i32 = TRAY_WIDTH + 2 * (GAP + GROUP_WIDTH) + 2 + SETTINGS_WIDTH + GAP;
 const FOOTER_STATS: i32 = 343;
 
 // The status area stays visible while a path, notice or mouse hint changes.
@@ -32,10 +36,9 @@ pub(super) fn footer_hint(width: i32, height: i32) -> Area {
     area(32, height - 23, (width - FOOTER_STATS - 40).max(0), 23)
 }
 
-// The tray, layout selector, group controls and settings share a fixed right
-// edge. Use the same plan for painting, hit testing, scrolling and resizing.
+// New and Edit follow the last tab. Keep the task actions anchored to the
+// right edge so that resizing or adding a tab cannot move Stop under Edit.
 struct Header {
-    wide: bool,
     tray_x: i32,
     pitch: i32,
     slots: usize,
@@ -46,26 +49,25 @@ impl Header {
     fn new(width: i32, count: usize) -> Self {
         let count = count.max(1);
         let list = if count > 1 { NAV } else { 0 };
-        let roomy = width - WIDE_TOOLS - TAB_LEFT - 106 - list;
-        let wide = width >= 1100 && count <= (roomy.max(0) / 100) as usize;
-        let tray_x = width - if wide { WIDE_TOOLS } else { COMPACT_TOOLS };
-        let available = if wide {
-            roomy
-        } else {
-            tray_x - TAB_LEFT - 64 - list
-        };
+        let tray_x = width - RIGHT_TOOLS;
+        let available = tray_x - GAP - 2 * TAB_ACTION - list - TAB_LEFT;
         // Only pay for scroll arrows if the complete row cannot fit.
         let arrows = count > (available / TAB_MIN).max(1) as usize;
         let space = available - if arrows { 2 * NAV } else { 0 };
         let slots = count.min((space / TAB_MIN).max(1) as usize);
         let pitch = (space / slots as i32).clamp(1, 144);
         Self {
-            wide,
             tray_x,
             pitch,
             slots,
             arrows,
         }
+    }
+    fn tabs_end(&self) -> i32 {
+        TAB_LEFT + self.slots as i32 * self.pitch
+    }
+    fn navigation_end(&self) -> i32 {
+        self.tabs_end() + if self.arrows { 2 * NAV } else { 0 }
     }
     fn first(&self, previous: usize, active: usize, total: usize) -> usize {
         previous
@@ -84,9 +86,8 @@ pub(super) fn drag_target(
     y: i32,
 ) -> (Option<usize>, i32) {
     let plan = Header::new(width, count);
-    let right = TAB_LEFT + plan.slots as i32 * plan.pitch;
-    let end = right + if plan.arrows { NAV * 2 } else { 0 };
-    if !(0..44).contains(&y) || !(0..=end).contains(&x) {
+    let right = plan.tabs_end();
+    if !(0..44).contains(&y) || !(0..plan.navigation_end()).contains(&x) {
         return (None, 0);
     }
     let position =
@@ -191,20 +192,22 @@ impl App {
                 return None;
             }
             let Some(s) = self.panes.get(&p.id) else {
-                return Some(false);
+                return Some((false, false));
             };
             if s.search || s.pending {
                 return None;
             }
-            let enabled = match s.state {
-                "running" if s.pid.is_some() => true,
-                "" | "stopped" | "exited" => false,
+            // After a launcher hands off, Stop and Restart stay enabled but
+            // stdin is closed. These two control states vary independently.
+            let controls = match s.state {
+                "running" | "observing" | "checking" | "unhealthy" => (true, s.can_input),
+                "" | "stopped" | "exited" => (false, false),
                 _ => return None,
             };
             s.widgets
                 .as_ref()
-                .is_none_or(|w| w.input_active == enabled && w.log.following())
-                .then_some(enabled)
+                .is_none_or(|w| w.input_active == controls.1 && w.log.following())
+                .then_some(controls)
         };
         background(old) == background(next)
             && old.panes[..old.layout]
@@ -217,8 +220,7 @@ impl App {
     // their own text; only the tab strip, metadata and hint can differ.
     pub(super) unsafe fn repaint_frames(&self) {
         let header = Header::new(self.width, self.cfg.tabs.len());
-        let right =
-            TAB_LEFT + header.slots as i32 * header.pitch + if header.arrows { 2 * NAV } else { 0 };
+        let right = header.navigation_end();
         InvalidateRect(self.window, &area(0, 0, right, 44).rect(self.dpi), 0);
         for i in 0..self.tab().layout {
             let b = self.geometry(i);
@@ -267,24 +269,28 @@ impl App {
             } else if i + 1 < first + cap && self.cfg.tabs[i + 1].id != self.cfg.active {
                 c.fill(area(x + tab_width - 2, 15, 1, 14), LINE);
             }
-            let failed = tab
-                .panes
-                .iter()
-                .any(|p| self.panes.get(&p.id).is_some_and(|s| s.state == "failed"));
+            let failed = tab.panes.iter().any(|p| {
+                self.panes
+                    .get(&p.id)
+                    .is_some_and(|s| matches!(s.state, "failed" | "unhealthy"))
+            });
             let marked = failed || tab.panes.iter().any(|p| self.busy(&p.id));
-            let inset = if tab_width >= 100 {
+            let show_icon = tab_width >= 100;
+            let inset = if show_icon {
                 c.layout_icon(x + 8, 16, tab.layout, if sel { ACCENT } else { SOFT }, bg);
                 29
+            } else if marked {
+                4
             } else {
                 7
             };
-            let right = if marked { 16 } else { 6 };
+            let right = if marked { 15 } else { 6 };
             c.label(
                 area(x + inset, 6, pos.w - inset - right, 31),
                 &tab.name,
                 REG,
                 if sel { TEXT } else { SOFT },
-                inset == 7,
+                !show_icon,
             );
             if marked {
                 c.pill(
@@ -342,79 +348,32 @@ impl App {
             x += NAV;
         }
         c.tool(
-            area(x, 8, 28, 28),
+            area(x, 8, TAB_ACTION, 28),
             1000,
             "\u{e710}",
             "新建标签   Ctrl+T",
             SOFT,
             true,
         );
-        if plan.wide {
-            c.button(area(x + 32, 8, 66, 28), 1001, "标签设置", false, true);
-        } else {
-            c.tool(
-                area(x + 28, 8, 28, 28),
-                1001,
-                "\u{e70f}",
-                "标签设置    ·    编辑当前标签",
-                SOFT,
-                true,
-            );
-        }
+        c.tool(
+            area(x + TAB_ACTION, 8, TAB_ACTION, 28),
+            1001,
+            "\u{e70f}",
+            "编辑标签名称和分屏布局    ·    也可双击标签",
+            SOFT,
+            true,
+        );
         let t = self.tab();
-        let x = self.width - 344;
-        let start = x - if plan.wide { 96 } else { 8 };
-        let tray = area(plan.tray_x, 7, 50, 30);
+        let tray = area(plan.tray_x, 8, TRAY_WIDTH, 28);
         c.button(tray, 1009, "托盘", false, true);
         if let Some(hit) = c.hits.last_mut() {
             hit.hint = "收起到托盘   Ctrl+M    ·    任务继续运行".into();
         }
-        let width = x + 130 - start;
-        let step = (width - 2) / 4;
-        c.pill(area(start, 7, width, 30), BOARD, 5);
-        for (k, (cmd, name)) in [
-            (1010, "一屏"),
-            (1011, "二屏"),
-            (1005, "三屏"),
-            (1006, "四屏"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = t.layout == k + 1;
-            let u = start + 1 + k as i32 * step;
-            let p = area(u, 9, step, 26);
-            let bg = if selected {
-                SEL
-            } else if c.hot == cmd {
-                0x1e2530
-            } else {
-                BOARD
-            };
-            c.pill(p, bg, 4);
-            let indent = if plan.wide {
-                c.layout_icon(u + 4, 16, k + 1, if selected { ACCENT } else { SOFT }, bg);
-                20
-            } else {
-                0
-            };
-            c.label(
-                area(u + indent, 8, step - indent, 27),
-                name,
-                REG,
-                if selected { TEXT } else { SOFT },
-                true,
-            );
-            c.hit(
-                p,
-                cmd,
-                &format!("切换到{name}    收起的窗格继续运行"),
-                false,
-            );
-        }
+        let stop_x = plan.tray_x + TRAY_WIDTH + GAP;
+        let start_x = stop_x + GROUP_WIDTH + GAP;
         let background = t.panes[t.layout..].iter().any(|p| self.busy(&p.id));
         c.button(
-            area(x + 139, 7, 79, 30),
+            area(stop_x, 8, GROUP_WIDTH, 28),
             1004,
             if background {
                 "停止可见"
@@ -425,7 +384,7 @@ impl App {
             active > 0,
         );
         c.button(
-            area(x + 224, 7, 79, 30),
+            area(start_x, 8, GROUP_WIDTH, 28),
             1003,
             if background {
                 "启动可见"
@@ -436,7 +395,7 @@ impl App {
             active < total,
         );
         c.tool(
-            area(x + 309, 7, 28, 30),
+            area(start_x + GROUP_WIDTH + 2, 8, SETTINGS_WIDTH, 28),
             1002,
             "\u{e713}",
             "显示、日志缓冲与托盘设置",
@@ -459,6 +418,9 @@ impl App {
         let p = original.unwrap_or(p);
         let (label, color) = match state {
             "running" => ("运行中", ACCENT),
+            "observing" => ("监控中", ACCENT),
+            "checking" => ("检测中", 0xffca76),
+            "unhealthy" => ("未就绪", RED),
             "waiting" => ("等待中", 0xffca76),
             "starting" => ("启动中", 0xffca76),
             "stopping" => ("停止中", 0xffca76),
@@ -574,7 +536,7 @@ impl App {
             "\u{e72c}",
             "重启",
             SOFT,
-            state == "running",
+            s.is_some_and(Session::running),
         );
         let edit = area(tools_x + 54, tool_y + 1, 42, 24);
         c.pill(edit, if c.hot == id + 6 { 0x333f50 } else { SEL }, 4);
@@ -836,9 +798,21 @@ mod tests {
         assert_eq!(drag_target(1250, 3, 0, 405, 45), (None, 0));
         assert_eq!(drag_target(1250, 3, 0, 500, 21), (None, 0));
         assert_eq!(drag_target(880, 14, 3, 12, 20), (Some(3), -1));
-        assert_eq!(drag_target(880, 14, 3, 330, 20), (Some(7), 1));
-        assert_eq!(drag_target(880, 14, 10, 330, 20), (Some(14), 0));
-        assert_eq!(drag_target(880, 14, 10, -2, 20), (None, 0));
+        let narrow = Header::new(880, 14);
+        assert_eq!(drag_target(880, 14, 3, 330, 20), (Some(7), 0));
+        assert_eq!(
+            drag_target(880, 14, 3, narrow.tabs_end() - 2, 20),
+            (Some(10), 1)
+        );
+        assert_eq!(
+            drag_target(880, 14, 7, narrow.navigation_end() - 1, 20),
+            (Some(14), 0)
+        );
+        assert_eq!(
+            drag_target(880, 14, 7, narrow.navigation_end(), 20),
+            (None, 0)
+        );
+        assert_eq!(drag_target(880, 14, 7, -2, 20), (None, 0));
     }
 
     #[test]
@@ -850,13 +824,23 @@ mod tests {
                 assert!((TAB_MIN..=144).contains(&p.pitch));
                 assert_eq!(p.arrows, p.slots < n);
                 let list = if n > 1 { NAV } else { 0 };
-                let arrows = if p.arrows { NAV * 2 } else { 0 };
-                let controls = if p.wide { 98 } else { 56 };
-                let edge = TAB_LEFT + p.pitch * p.slots as i32 + arrows + list + controls;
-                assert!(edge + 8 <= p.tray_x);
+                let edge = p.navigation_end() + list + 2 * TAB_ACTION;
+                assert!(edge + GAP <= p.tray_x);
+                assert_eq!(
+                    p.tray_x + TRAY_WIDTH + 2 * (GAP + GROUP_WIDTH) + 2 + SETTINGS_WIDTH + GAP,
+                    width
+                );
                 if p.arrows {
-                    assert!(!p.wide);
-                    assert!(TAB_LEFT + TAB_MIN * n as i32 + list + controls + 8 > p.tray_x);
+                    assert!(TAB_LEFT + TAB_MIN * n as i32 + list + 2 * TAB_ACTION + GAP > p.tray_x);
+                    assert!(
+                        TAB_LEFT
+                            + TAB_MIN * (p.slots as i32 + 1)
+                            + 2 * NAV
+                            + list
+                            + 2 * TAB_ACTION
+                            + GAP
+                            > p.tray_x
+                    );
                 }
                 for i in [0, n / 2, n - 1] {
                     for old in [0, n / 2, n - 1] {
@@ -866,8 +850,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(Header::new(1250, 20).slots, 9);
-        assert_eq!(Header::new(880, 20).slots, 4);
+        assert_eq!(Header::new(1250, 20).slots, 12);
+        assert_eq!(Header::new(880, 20).slots, 7);
+        assert_eq!(Header::new(1920, 24).slots, 20);
+        assert!(!Header::new(1250, 12).arrows);
+        assert!(!Header::new(880, 7).arrows);
     }
 
     #[test]
@@ -877,9 +864,6 @@ mod tests {
             assert!(hint.w > 0);
             assert_eq!(hint.x + hint.w + 8, width - FOOTER_STATS);
             assert_eq!(hint.y + hint.h, 720);
-            let plan = Header::new(width, 1);
-            let layout_left = width - 344 - if plan.wide { 96 } else { 8 };
-            assert_eq!(layout_left - (plan.tray_x + 50), 7);
         }
     }
 
